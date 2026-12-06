@@ -20,6 +20,7 @@
 //! returns the pending object, then the mined tx after inclusion.
 //! `--arc.expose-pending-txs` (filter off): sender+nonce returns the pool tx.
 
+use alloy_network::TransactionResponse;
 use alloy_primitives::{address, Address, TxHash, U256};
 use alloy_rpc_types_eth::TransactionRequest;
 use alloy_signer_local::PrivateKeySigner;
@@ -67,16 +68,16 @@ async fn test_pending_tx_lookups() -> Result<()> {
         eyre::eyre!("eth_getTransactionByHash returned null for pending tx {hash}")
     })?;
     assert_eq!(
-        *pending_by_hash.inner.tx_hash(),
+        pending_by_hash.tx_hash(),
         hash,
         "getTransactionByHash must return the pending transaction"
     );
     assert!(
-        pending_by_hash.block_number.is_none(),
+        pending_by_hash.block_number().is_none(),
         "pending getTransactionByHash must have null blockNumber"
     );
     assert!(
-        pending_by_hash.block_hash.is_none(),
+        pending_by_hash.block_hash().is_none(),
         "pending getTransactionByHash must have null blockHash"
     );
 
@@ -92,25 +93,25 @@ async fn test_pending_tx_lookups() -> Result<()> {
         .ok_or_else(|| eyre::eyre!("eth_getTransactionByHash returned null for mined tx {hash}"))?;
 
     assert_eq!(
-        *mined_by_nonce.inner.tx_hash(),
+        mined_by_nonce.tx_hash(),
         hash,
         "sender+nonce lookup must return the mined transaction"
     );
     assert_eq!(
-        *mined_by_hash.inner.tx_hash(),
+        mined_by_hash.tx_hash(),
         hash,
         "getTransactionByHash must return the same mined transaction"
     );
     assert!(
-        mined_by_nonce.block_number.is_some(),
+        mined_by_nonce.block_number().is_some(),
         "mined sender+nonce result must include a block number"
     );
     assert!(
-        mined_by_hash.block_number.is_some(),
+        mined_by_hash.block_number().is_some(),
         "mined getTransactionByHash result must include a block number"
     );
-    assert_eq!(mined_by_nonce.block_number, mined_by_hash.block_number);
-    assert_eq!(mined_by_nonce.block_hash, mined_by_hash.block_hash);
+    assert_eq!(mined_by_nonce.block_number(), mined_by_hash.block_number());
+    assert_eq!(mined_by_nonce.block_hash(), mined_by_hash.block_hash());
 
     Ok(())
 }
@@ -130,16 +131,16 @@ async fn test_sender_nonce_lookup_with_expose_pending_txs() -> Result<()> {
             eyre::eyre!("pool-only sender+nonce lookup returned null with --arc.expose-pending-txs")
         })?;
     assert_eq!(
-        *pending_by_nonce.inner.tx_hash(),
+        pending_by_nonce.tx_hash(),
         hash,
         "exposed sender+nonce lookup must return the pool transaction"
     );
     assert!(
-        pending_by_nonce.block_number.is_none(),
+        pending_by_nonce.block_number().is_none(),
         "pool-only sender+nonce result must have null blockNumber"
     );
     assert!(
-        pending_by_nonce.block_hash.is_none(),
+        pending_by_nonce.block_hash().is_none(),
         "pool-only sender+nonce result must have null blockHash"
     );
 

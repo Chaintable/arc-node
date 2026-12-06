@@ -181,7 +181,10 @@ async fn connect_and_subscribe(
         Ok(block_number) => {
             let height = Height::new(block_number);
             debug!(%ws_url, %height, "Initial block height");
-            let _ = update_tx.send(make_update(height)).await;
+            if update_tx.send(make_update(height)).await.is_err() {
+                // Channel closed, exit
+                return Ok(());
+            }
         }
         Err(error) => {
             warn!(%ws_url, %error, "Failed to get initial block number");
@@ -263,21 +266,14 @@ impl WsSubscriptionManager {
     /// Start WebSocket subscriptions for all peers
     pub fn start_subscriptions(&self, peers: &crate::rpc_sync::peers::RpcPeers) {
         for peer in peers.all() {
-            if let Some(ws_url) = &peer.ws_url {
-                spawn_ws_subscription(
-                    peer.http_url.clone(),
-                    ws_url.clone(),
-                    peer.peer_id,
-                    self.update_tx.clone(),
-                    self.cancel_token.clone(),
-                    self.stale_timeout,
-                );
-            } else {
-                warn!(
-                    http_url = %peer.http_url,
-                    "No WebSocket URL for peer, skipping subscription"
-                );
-            }
+            spawn_ws_subscription(
+                peer.http_url.clone(),
+                peer.ws_url.clone(),
+                peer.peer_id,
+                self.update_tx.clone(),
+                self.cancel_token.clone(),
+                self.stale_timeout,
+            );
         }
     }
 }
@@ -287,8 +283,55 @@ mod tests {
     use super::*;
     use std::future;
 
+    use futures::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
     fn test_url() -> Url {
         "wss://example.invalid/ws".parse().unwrap()
+    }
+
+    /// Localhost JSON-RPC WebSocket stub that answers the Alloy requests
+    /// `connect_and_subscribe` makes before the initial-height send.
+    async fn serve_json_rpc_ws_stub(listener: TcpListener) {
+        let (stream, _) = listener.accept().await.expect("accept WebSocket client");
+        let mut ws = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("complete WebSocket handshake");
+
+        while let Some(msg) = ws.next().await {
+            let msg = msg.expect("read WebSocket frame");
+            match msg {
+                Message::Text(text) => {
+                    let req: Value = serde_json::from_str(&text).expect("JSON-RPC request");
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let result = match method {
+                        "eth_subscribe" => {
+                            // Alloy deserializes the subscription id as B256.
+                            json!("0x0000000000000000000000000000000000000000000000000000000000000001")
+                        }
+                        "eth_blockNumber" => json!("0x2a"),
+                        "eth_unsubscribe" => json!(true),
+                        other => panic!("unexpected JSON-RPC method: {other}"),
+                    };
+                    let response = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result,
+                    });
+                    ws.send(Message::Text(response.to_string().into()))
+                        .await
+                        .expect("send JSON-RPC response");
+                }
+                Message::Ping(payload) => {
+                    ws.send(Message::Pong(payload)).await.expect("answer ping");
+                }
+                Message::Close(_) => break,
+                Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
+            }
+        }
     }
 
     /// A `subscription.recv()` future that never resolves must not block
@@ -344,5 +387,35 @@ mod tests {
             .await
             .expect("ready future must return Ok");
         assert_eq!(value, 7);
+    }
+
+    #[tokio::test]
+    async fn connect_and_subscribe_stops_when_initial_height_channel_is_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub listener");
+        let addr = listener.local_addr().expect("stub local addr");
+        let stub = tokio::spawn(serve_json_rpc_ws_stub(listener));
+
+        let ws_url = Url::parse(&format!("ws://{addr}")).expect("ws url");
+        let http_url = Url::parse("http://example.invalid").expect("http url");
+        let (update_tx, update_rx) = mpsc::channel(1);
+        drop(update_rx);
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_and_subscribe(
+                &ws_url,
+                &http_url,
+                PeerId::random(),
+                &update_tx,
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .expect("connect_and_subscribe must finish before the test timeout")
+        .expect("closed channel must end the subscription cleanly");
+
+        let _ = stub.await;
     }
 }

@@ -29,12 +29,13 @@ pub mod evm;
 pub mod executor;
 pub mod frame_result;
 pub mod handler;
-mod inspect;
 mod log;
 pub mod opcode;
+mod receipt;
 pub mod subcall;
 #[cfg(test)]
 mod subcall_test;
+pub(crate) mod validator_set;
 
 // Re-export commonly used types
 pub use evm::{

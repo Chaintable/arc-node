@@ -14,14 +14,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(test)]
 use alloy_consensus::TxEnvelope;
 use alloy_eips::{BlockId, BlockNumberOrTag};
+use alloy_json_rpc::{RequestPacket, ResponsePacket};
 use alloy_network::eip2718::Decodable2718;
 use alloy_primitives::Bytes;
 use alloy_rpc_client::RpcClient;
-use alloy_rpc_types_eth::{pubsub::SubscriptionKind, BlockOverrides, Bundle, TransactionRequest};
-use alloy_rpc_types_trace::geth::GethDebugTracingCallOptions;
-use alloy_transport::{RpcError, TransportErrorKind};
+use alloy_rpc_types_eth::{pubsub::SubscriptionKind, Bundle};
+use alloy_transport::{
+    utils::guess_local_url, RpcError, TransportError, TransportErrorKind, TransportFut,
+    TransportResult,
+};
+use arc_primitives::ArcTxEnvelope;
 use jsonrpsee::{
     core::middleware::{layer::Either, Batch, BatchEntry, Notification, RpcServiceT},
     types::{
@@ -29,7 +34,6 @@ use jsonrpsee::{
     },
     BatchResponseBuilder, MethodResponse,
 };
-use reth_rpc_server_types::constants::gas_oracle::RPC_DEFAULT_GAS_CAP;
 use serde::{
     de::{DeserializeOwned, IgnoredAny},
     Deserialize,
@@ -49,6 +53,7 @@ use tower::Layer;
 
 const ETH_SUBSCRIBE_METHOD: &str = "eth_subscribe";
 const ETH_NEW_PENDING_TX_FILTER_METHOD: &str = "eth_newPendingTransactionFilter";
+const ETH_PENDING_TRANSACTIONS_METHOD: &str = "eth_pendingTransactions";
 const ETH_GET_BLOCK_BY_NUMBER_METHOD: &str = "eth_getBlockByNumber";
 const BLOCK_NUMBER_OBJECT_KEY: &str = "number";
 const BLOCK_ID_OBJECT_KEY_SNAKE: &str = "block_id";
@@ -60,7 +65,16 @@ const ETH_GET_TX_BY_BLOCK_NUMBER_AND_INDEX_METHOD: &str = "eth_getTransactionByB
 const ETH_GET_RAW_TX_BY_BLOCK_NUMBER_AND_INDEX_METHOD: &str =
     "eth_getRawTransactionByBlockNumberAndIndex";
 const ETH_GET_UNCLE_COUNT_BY_BLOCK_NUMBER_METHOD: &str = "eth_getUncleCountByBlockNumber";
+const ETH_GET_UNCLE_BY_BLOCK_NUMBER_AND_INDEX_METHOD: &str = "eth_getUncleByBlockNumberAndIndex";
 const ETH_GET_HEADER_BY_NUMBER_METHOD: &str = "eth_getHeaderByNumber";
+const ETH_GET_BLOCK_ACCESS_LIST_BY_BLOCK_NUMBER_METHOD: &str =
+    "eth_getBlockAccessListByBlockNumber";
+const ETH_GET_BLOCK_ACCESS_LIST_METHOD: &str = "eth_getBlockAccessList";
+const ETH_GET_BLOCK_ACCESS_LIST_RAW_METHOD: &str = "eth_getBlockAccessListRaw";
+// jsonrpsee proc-macro field name for eth_getBlockAccessListRaw's BlockId param.
+// Reth's trait declares `block: BlockId` where its other BlockId methods declare
+// `block_id` — see reth-rpc-eth-api/src/core.rs.
+const BLOCK_OBJECT_KEY: &str = "block";
 // jsonrpsee proc-macro field name for eth_getHeaderByNumber's BlockNumberOrTag param.
 // Reth's trait declares `hash: BlockNumberOrTag` (copy-paste from getHeaderByHash) —
 // see reth-rpc-eth-api/src/core.rs. If that arg is ever renamed, update this key and
@@ -75,11 +89,6 @@ const RAW_TX_BYTES_OBJECT_KEY: &str = "bytes";
 const ETH_SEND_RAW_TRANSACTION_METHOD: &str = "eth_sendRawTransaction";
 const ETH_SEND_RAW_TRANSACTION_SYNC_METHOD: &str = "eth_sendRawTransactionSync";
 const ETH_CALL_MANY_METHOD: &str = "eth_callMany";
-const ETH_CALL_METHOD: &str = "eth_call";
-const TRACE_CALL_METHOD: &str = "trace_call";
-const DEBUG_TRACE_CALL_METHOD: &str = "debug_traceCall";
-const DEBUG_TRACE_CALL_MANY_METHOD: &str = "debug_traceCallMany";
-const ETH_CREATE_ACCESS_LIST_METHOD: &str = "eth_createAccessList";
 const PENDING_TX_SUBSCRIPTION_ERROR_CODE: i32 = -32001;
 const BATCH_TOO_LARGE_ERROR_CODE: i32 = -32600;
 // JSON-RPC "Invalid params": the request asks for more work than the cap allows,
@@ -87,8 +96,6 @@ const BATCH_TOO_LARGE_ERROR_CODE: i32 = -32600;
 // caller will not retry and amplify the load.
 const CALL_MANY_REJECTED_ERROR_CODE: i32 = -32602;
 const CALL_MANY_REJECTED_METRIC: &str = "arc_rpc_call_many_rejected_total";
-const RPC_GAS_CAP_REJECTED_ERROR_CODE: i32 = -32602;
-const RPC_GAS_CAP_REJECTED_METRIC: &str = "arc_rpc_gas_cap_rejected_total";
 const UNPROTECTED_TX_ERROR_CODE: i32 = -32000;
 const UNPROTECTED_TX_ERROR_MSG: &str =
     "only replay-protected (EIP-155) transactions allowed over RPC";
@@ -135,6 +142,28 @@ impl Default for CallManyLimits {
     }
 }
 
+/// Size and work limits the Arc RPC middleware applies to JSON-RPC requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArcRpcLimits {
+    /// Maximum response size in bytes, mirrors `--rpc.max-response-size`.
+    pub max_response_body_size: usize,
+    /// Maximum number of entries permitted in a JSON-RPC batch request.
+    pub max_batch_entries: NonZeroUsize,
+    /// Limits on `eth_callMany` work.
+    pub call_many: CallManyLimits,
+}
+
+impl Default for ArcRpcLimits {
+    fn default() -> Self {
+        Self {
+            // Reth's `--rpc.max-response-size` default of 160 MB.
+            max_response_body_size: 160 * 1024 * 1024,
+            max_batch_entries: ARC_RPC_MAX_BATCH_ENTRIES_DEFAULT,
+            call_many: CallManyLimits::default(),
+        }
+    }
+}
+
 /// Default transaction relay timeout.
 pub const DEFAULT_TX_RELAY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -143,11 +172,13 @@ pub const DEFAULT_TX_RELAY_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct ArcRpcLayer {
     /// When true (default), blocks all RPC methods that can expose pending-block
     /// state: `eth_subscribe("newPendingTransactions")`, `eth_newPendingTransactionFilter`,
-    /// and the block-content methods
+    /// `eth_pendingTransactions`, and the block-content methods
     /// `eth_getBlockByNumber`, `eth_getBlockReceipts`,
     /// `eth_getBlockTransactionCountByNumber`, `eth_getTransactionByBlockNumberAndIndex`,
     /// `eth_getRawTransactionByBlockNumberAndIndex`, `eth_getUncleCountByBlockNumber`,
-    /// and `eth_getHeaderByNumber` when called with the `"pending"` tag.
+    /// `eth_getUncleByBlockNumberAndIndex`, `eth_getHeaderByNumber`,
+    /// `eth_getBlockAccessListByBlockNumber`, `eth_getBlockAccessList`, and
+    /// `eth_getBlockAccessListRaw` when called with the `"pending"` tag.
     /// `eth_getTransactionBySenderAndNonce` is forwarded, then pending
     /// answers are removed so committed sender+nonce lookups still work.
     /// When false, the filter is bypassed and these are allowed.
@@ -158,15 +189,8 @@ pub struct ArcRpcLayer {
     /// P2P-received transactions and transactions included in blocks by other
     /// validators are not affected.
     pub allow_unprotected_txs: bool,
-    /// Mirrors `--rpc.max-response-size` from the server config (in bytes).
-    pub max_response_body_size: usize,
-    /// Maximum number of entries permitted in a JSON-RPC batch request.
-    pub max_batch_entries: NonZeroUsize,
-    /// Limits on `eth_callMany` work.
-    pub call_many_limits: CallManyLimits,
-    /// Mirrors `--rpc.gascap`; zero disables the block gas-limit override check,
-    /// as it disables Reth's cap.
-    pub rpc_gas_cap: u64,
+    /// Size and work limits applied to each JSON-RPC request.
+    pub limits: ArcRpcLimits,
     /// Transaction relay upstreams, or `None` when relaying is disabled.
     pub tx_relays: Option<TxRelays>,
 }
@@ -176,35 +200,25 @@ impl Default for ArcRpcLayer {
         Self {
             filter_pending_txs: true,
             allow_unprotected_txs: false,
-            max_response_body_size: usize::MAX,
-            max_batch_entries: ARC_RPC_MAX_BATCH_ENTRIES_DEFAULT,
-            call_many_limits: CallManyLimits::default(),
-            rpc_gas_cap: RPC_DEFAULT_GAS_CAP,
+            limits: ArcRpcLimits::default(),
             tx_relays: None,
         }
     }
 }
 
 impl ArcRpcLayer {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         filter_pending_txs: bool,
         allow_unprotected_txs: bool,
-        max_response_body_size: usize,
-        max_batch_entries: NonZeroUsize,
-        call_many_limits: CallManyLimits,
-        rpc_gas_cap: u64,
+        limits: ArcRpcLimits,
         tx_relays: Vec<String>,
         tx_relay_timeout: Duration,
     ) -> Self {
         Self {
             filter_pending_txs,
             allow_unprotected_txs,
-            max_response_body_size,
-            max_batch_entries,
-            call_many_limits,
-            rpc_gas_cap,
-            tx_relays: TxRelays::new(&tx_relays, max_response_body_size, tx_relay_timeout),
+            limits,
+            tx_relays: TxRelays::new(&tx_relays, limits.max_response_body_size, tx_relay_timeout),
         }
     }
 }
@@ -224,9 +238,7 @@ where
     S: Clone,
 {
     type Service = BatchSizeLimitMiddleware<
-        CallManyLimitMiddleware<
-            RpcGasCapMiddleware<RejectUnprotectedTxsMiddleware<MaybePendingFilter<S>>>,
-        >,
+        CallManyLimitMiddleware<RejectUnprotectedTxsMiddleware<MaybePendingFilter<S>>>,
     >;
 
     fn layer(&self, inner: S) -> Self::Service {
@@ -240,7 +252,7 @@ where
         let pending_layer = if self.filter_pending_txs {
             Either::Left(NoPendingTransactionsRpcMiddleware {
                 service: relayed,
-                max_response_body_size: self.max_response_body_size,
+                max_response_body_size: self.limits.max_response_body_size,
             })
         } else {
             Either::Right(relayed)
@@ -248,22 +260,15 @@ where
         let inner_layer = RejectUnprotectedTxsMiddleware {
             service: pending_layer,
             allow_unprotected_txs: self.allow_unprotected_txs,
-            max_response_body_size: self.max_response_body_size,
-        };
-        // Inside the `eth_callMany` cap, which must see a batch whole: this
-        // guard forwards a batch entry by entry.
-        let gas_cap_layer = RpcGasCapMiddleware {
-            service: inner_layer,
-            rpc_gas_cap: self.rpc_gas_cap,
-            max_response_body_size: self.max_response_body_size,
+            max_response_body_size: self.limits.max_response_body_size,
         };
         let service = CallManyLimitMiddleware {
-            service: gas_cap_layer,
-            limits: self.call_many_limits,
+            service: inner_layer,
+            limits: self.limits.call_many,
         };
         BatchSizeLimitMiddleware {
             service,
-            max_entries: self.max_batch_entries,
+            max_entries: self.limits.max_batch_entries,
         }
     }
 }
@@ -572,258 +577,6 @@ fn measure_call_many(params: Params<'_>) -> Option<CallManyCost> {
 /// accounts without deserializing each override body.
 type StateOverrideKeys = BTreeMap<String, IgnoredAny>;
 
-/// RPC middleware that rejects simulation requests asking for more gas than
-/// `--rpc.gascap`, where Reth does not apply the cap itself.
-///
-/// Reth gives a simulated call that omits `gas` and sets a non-zero fee the
-/// smaller of the caller's allowance and the block gas limit, in place of the
-/// RPC gas cap. A balance override lifts the allowance, which leaves the block
-/// gas limit as the only bound, so an override of it must not exceed the cap.
-/// `eth_createAccessList` runs the request's own `gas` uncapped, so that must
-/// not exceed it either. `eth_estimateGas` and `trace_callMany` take no block
-/// override, so the chain's block gas limit bounds them, and `eth_simulateV1`
-/// checks its own overrides.
-#[derive(Clone, Debug)]
-pub struct RpcGasCapMiddleware<S> {
-    service: S,
-    rpc_gas_cap: u64,
-    max_response_body_size: usize,
-}
-
-impl<S> RpcGasCapMiddleware<S> {
-    pub fn new(service: S, rpc_gas_cap: u64) -> Self {
-        Self {
-            service,
-            rpc_gas_cap,
-            max_response_body_size: usize::MAX,
-        }
-    }
-}
-
-impl<S> RpcServiceT for RpcGasCapMiddleware<S>
-where
-    S: RpcServiceT<
-            MethodResponse = MethodResponse,
-            NotificationResponse = MethodResponse,
-            BatchResponse = MethodResponse,
-        > + Send
-        + Sync
-        + Clone
-        + 'static,
-{
-    type MethodResponse = S::MethodResponse;
-    type NotificationResponse = S::NotificationResponse;
-    type BatchResponse = S::BatchResponse;
-
-    fn call<'a>(&self, req: Request<'a>) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
-        let service = self.service.clone();
-        let rpc_gas_cap = self.rpc_gas_cap;
-        async move {
-            if let Err(err) = check_rpc_gas_cap(&req, rpc_gas_cap) {
-                return MethodResponse::error(req.id(), err);
-            }
-            service.call(req).await
-        }
-    }
-
-    fn batch<'a>(&self, req: Batch<'a>) -> impl Future<Output = Self::BatchResponse> + Send + 'a {
-        let service = self.service.clone();
-        let rpc_gas_cap = self.rpc_gas_cap;
-        let max_response_body_size = self.max_response_body_size;
-        async move {
-            forward_batch_with_guard(&service, req, max_response_body_size, |request| {
-                check_rpc_gas_cap(request, rpc_gas_cap)
-            })
-            .await
-        }
-    }
-
-    fn notification<'a>(
-        &self,
-        n: Notification<'a>,
-    ) -> impl Future<Output = Self::NotificationResponse> + Send + 'a {
-        self.service.notification(n)
-    }
-}
-
-/// Rejects a request whose block gas-limit override, or `eth_createAccessList`
-/// gas, exceeds `rpc_gas_cap`.
-///
-/// Params the guard cannot read are forwarded: it reads them with the
-/// handler's own types, so the handler rejects the same payload with its own
-/// error before executing anything.
-fn check_rpc_gas_cap(req: &Request<'_>, rpc_gas_cap: u64) -> Result<(), ErrorObjectOwned> {
-    if rpc_gas_cap == 0 {
-        return Ok(());
-    }
-    let Some(slots) = gas_limit_slots(req.method_name()) else {
-        return Ok(());
-    };
-    let Some(gas_limit) =
-        read_gas_limit_args(req.params(), &slots).and_then(|args| args.max_gas_limit())
-    else {
-        return Ok(());
-    };
-    if gas_limit <= rpc_gas_cap {
-        return Ok(());
-    }
-    metrics::counter!(RPC_GAS_CAP_REJECTED_METRIC).increment(1);
-    Err(ErrorObjectOwned::owned::<()>(
-        RPC_GAS_CAP_REJECTED_ERROR_CODE,
-        format!(
-            "{} gas limit {gas_limit} exceeds the RPC gas cap of {rpc_gas_cap} (--rpc.gascap)",
-            req.method_name()
-        ),
-        None,
-    ))
-}
-
-/// Positional index of each argument that can carry a gas limit the guard checks.
-#[derive(Default)]
-struct GasLimitSlots {
-    block_overrides: Option<usize>,
-    bundles: Option<usize>,
-    opts: Option<usize>,
-    request: Option<usize>,
-}
-
-/// Returns where `method` takes a gas limit to check, or `None` when it takes none.
-///
-/// Indices follow the trait declarations in reth-rpc-eth-api/src/core.rs and
-/// reth-rpc-api/src/{trace,debug}.rs. `debug_traceCallMany` ignores
-/// `opts.blockOverrides`, so only its bundles are read.
-fn gas_limit_slots(method: &str) -> Option<GasLimitSlots> {
-    let slots = match method {
-        ETH_CREATE_ACCESS_LIST_METHOD => GasLimitSlots {
-            request: Some(0),
-            ..Default::default()
-        },
-        ETH_CALL_METHOD => GasLimitSlots {
-            block_overrides: Some(3),
-            ..Default::default()
-        },
-        TRACE_CALL_METHOD => GasLimitSlots {
-            block_overrides: Some(4),
-            ..Default::default()
-        },
-        ETH_CALL_MANY_METHOD | DEBUG_TRACE_CALL_MANY_METHOD => GasLimitSlots {
-            bundles: Some(0),
-            ..Default::default()
-        },
-        DEBUG_TRACE_CALL_METHOD => GasLimitSlots {
-            opts: Some(2),
-            ..Default::default()
-        },
-        _ => return None,
-    };
-    Some(slots)
-}
-
-/// Named-param spellings jsonrpsee binds to a `block_overrides` argument.
-const BLOCK_OVERRIDES_KEYS: &[&str] = &["block_overrides", "blockOverrides"];
-
-/// The arguments that can carry a gas limit, read with alloy's own types so the
-/// guard's view of the wire format cannot drift from the handler's.
-#[derive(Default)]
-struct GasLimitArgs {
-    block_overrides: Option<BlockOverrides>,
-    bundles: Option<CallManyBundles>,
-    opts: Option<GethDebugTracingCallOptions>,
-    request: Option<TransactionRequest>,
-}
-
-impl GasLimitArgs {
-    /// Returns the largest gas limit the arguments set, or `None` when none is set.
-    fn max_gas_limit(&self) -> Option<u64> {
-        let request_gas = self.request.as_ref().and_then(|request| request.gas);
-        let bundle_overrides = self
-            .bundles
-            .iter()
-            .flatten()
-            .filter_map(|bundle| bundle.block_override.as_ref());
-        let opts_override = self
-            .opts
-            .as_ref()
-            .and_then(|opts| opts.block_overrides.as_ref());
-        self.block_overrides
-            .iter()
-            .chain(bundle_overrides)
-            .chain(opts_override)
-            .filter_map(|overrides| overrides.gas_limit)
-            .chain(request_gas)
-            .max()
-    }
-}
-
-/// Reads the arguments `slots` names, or `None` when the params cannot be read.
-///
-/// Only the arguments the method takes are read, so a malformed key the
-/// handler ignores cannot hide an override. Positional params skip the
-/// arguments before each slot, and a missing trailing one reads as absent, as
-/// jsonrpsee binds them.
-fn read_gas_limit_args(params: Params<'_>, slots: &GasLimitSlots) -> Option<GasLimitArgs> {
-    if params.is_object() {
-        // Borrowed `RawValue` leaves unread fields unparsed; `String` keys match
-        // escaped names the same way the handler does.
-        let named = params.parse::<BTreeMap<String, &RawValue>>().ok()?;
-        return Some(GasLimitArgs {
-            block_overrides: named_arg(&named, slots.block_overrides, BLOCK_OVERRIDES_KEYS)?,
-            bundles: named_arg(&named, slots.bundles, &["bundles"])?,
-            opts: named_arg(&named, slots.opts, &["opts"])?,
-            request: named_arg(&named, slots.request, &["request"])?,
-        });
-    }
-    let last = [
-        slots.block_overrides,
-        slots.bundles,
-        slots.opts,
-        slots.request,
-    ]
-    .into_iter()
-    .flatten()
-    .max()?;
-    let mut seq = params.sequence();
-    let mut args = GasLimitArgs::default();
-    for index in 0..=last {
-        let slot = Some(index);
-        if slot == slots.block_overrides {
-            args.block_overrides = seq.optional_next().ok()?;
-        } else if slot == slots.bundles {
-            args.bundles = seq.optional_next().ok()?;
-        } else if slot == slots.opts {
-            args.opts = seq.optional_next().ok()?;
-        } else if slot == slots.request {
-            args.request = seq.optional_next().ok()?;
-        } else {
-            seq.optional_next::<IgnoredAny>().ok()?;
-        }
-    }
-    Some(args)
-}
-
-/// Reads the named argument under `keys`; `Some(None)` when the method does not
-/// take it (`slot` is `None`) or the request omits it.
-///
-/// Returns `None` when the value cannot be read or is set under two spellings,
-/// both of which the handler rejects.
-fn named_arg<T: DeserializeOwned>(
-    named: &BTreeMap<String, &RawValue>,
-    slot: Option<usize>,
-    keys: &[&str],
-) -> Option<Option<T>> {
-    if slot.is_none() {
-        return Some(None);
-    }
-    let mut values = keys.iter().filter_map(|key| named.get(*key));
-    let Some(value) = values.next() else {
-        return Some(None);
-    };
-    if values.next().is_some() {
-        return None;
-    }
-    serde_json::from_str(value.get()).ok()
-}
-
 /// Applies `guard` to every call in a batch, replacing the entries it rejects
 /// with their error and forwarding the rest through `service` so inner
 /// middleware still sees them.
@@ -1057,10 +810,13 @@ fn error_if_unprotected_send_raw_tx(req: &Request<'_>) -> Result<(), ErrorObject
     let Some(bytes) = extract_raw_tx_bytes(req) else {
         return Ok(());
     };
-    let Ok(envelope) = TxEnvelope::decode_2718_exact(bytes.as_ref()) else {
+    let Ok(envelope) = ArcTxEnvelope::decode_2718_exact(bytes.as_ref()) else {
         return Ok(());
     };
-    if envelope.is_replay_protected() {
+    if envelope
+        .as_ethereum()
+        .is_none_or(|transaction| transaction.is_replay_protected())
+    {
         return Ok(());
     }
     Err(ErrorObjectOwned::owned::<()>(
@@ -1110,10 +866,11 @@ impl TxRelays {
     /// boundary; any that fail to parse here are skipped.
     ///
     /// `timeout` is applied as the connection timeout to every upstream and, in
-    /// [`Self::forward`], as the request timeout for async submissions.
+    /// `Self::forward`, as the request timeout for async submissions.
     pub fn new(urls: &[String], max_response_body_size: usize, timeout: Duration) -> Option<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(timeout)
+            .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .inspect_err(|e| {
                 tracing::warn!(target: "rpc::relay", %e, "failed to build tx relay HTTP client; relaying disabled");
@@ -1122,7 +879,7 @@ impl TxRelays {
         let clients: Vec<RpcClient> = urls
             .iter()
             .filter_map(|u| match reqwest::Url::parse(u) {
-                Ok(url) => Some(RpcClient::new_http_with_client(http.clone(), url)),
+                Ok(url) => Some(relay_client(http.clone(), url)),
                 Err(e) => {
                     tracing::warn!(target: "rpc::relay", url = %u, %e, "skipping invalid tx relay URL");
                     None
@@ -1201,6 +958,63 @@ fn should_failover(err: &RpcError<TransportErrorKind>) -> bool {
         }
         RpcError::ErrorResp(_) => false,
         _ => true,
+    }
+}
+
+/// Builds a relay upstream client over [`RelayHttp`].
+fn relay_client(client: reqwest::Client, url: reqwest::Url) -> RpcClient {
+    let is_local = guess_local_url(url.as_str());
+    RpcClient::new(RelayHttp { client, url }, is_local)
+}
+
+/// HTTP transport that reports every non-2xx response as
+/// [`TransportErrorKind::HttpError`], even when the body is a JSON-RPC error,
+/// so [`should_failover`] always classifies by status.
+#[derive(Clone, Debug)]
+struct RelayHttp {
+    client: reqwest::Client,
+    url: reqwest::Url,
+}
+
+impl RelayHttp {
+    async fn send(self, req: RequestPacket) -> TransportResult<ResponsePacket> {
+        let body = serde_json::to_vec(&req).map_err(TransportError::ser_err)?;
+        let resp = self
+            .client
+            .post(self.url)
+            .headers(req.headers())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(TransportErrorKind::custom)?;
+        let status = resp.status();
+        let body = resp.bytes().await.map_err(TransportErrorKind::custom)?;
+        if !status.is_success() {
+            return Err(TransportErrorKind::http_error(
+                status.as_u16(),
+                String::from_utf8_lossy(&body).into_owned(),
+            ));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|err| TransportError::deser_err(err, String::from_utf8_lossy(&body)))
+    }
+}
+
+impl tower::Service<RequestPacket> for RelayHttp {
+    type Response = ResponsePacket;
+    type Error = TransportError;
+    type Future = TransportFut<'static>;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: RequestPacket) -> Self::Future {
+        Box::pin(self.clone().send(req))
     }
 }
 
@@ -1356,12 +1170,21 @@ where
     }
 }
 
-/// Returns an error if the request is a pending-tx RPC (subscription or filter) that would leak pending transaction data.
+/// Returns an error if the request is a pending-tx RPC (subscription, filter, or pool dump) that would leak pending transaction data.
 fn error_if_pending_tx_rpc<'a>(req: &Request<'a>) -> Result<(), ErrorObject<'a>> {
     if req.method_name() == ETH_NEW_PENDING_TX_FILTER_METHOD {
         let error = ErrorObjectOwned::owned::<()>(
             PENDING_TX_SUBSCRIPTION_ERROR_CODE,
             "Pending transaction filters are not allowed",
+            None,
+        );
+        return Err(error);
+    }
+
+    if req.method_name() == ETH_PENDING_TRANSACTIONS_METHOD {
+        let error = ErrorObjectOwned::owned::<()>(
+            PENDING_TX_SUBSCRIPTION_ERROR_CODE,
+            "Pending transaction queries are not allowed",
             None,
         );
         return Err(error);
@@ -1392,15 +1215,58 @@ fn may_return_pending_tx(req: &Request<'_>) -> bool {
     req.method_name() == ETH_GET_TX_BY_SENDER_AND_NONCE_METHOD
 }
 
-fn is_pending_block_method(method: &str) -> bool {
-    method == ETH_GET_BLOCK_BY_NUMBER_METHOD
-        || method == ETH_GET_BLOCK_RECEIPTS_METHOD
-        || method == ETH_GET_BLOCK_TX_COUNT_BY_NUMBER_METHOD
-        || method == ETH_GET_TX_BY_BLOCK_NUMBER_AND_INDEX_METHOD
-        || method == ETH_GET_RAW_TX_BY_BLOCK_NUMBER_AND_INDEX_METHOD
-        || method == ETH_GET_UNCLE_COUNT_BY_BLOCK_NUMBER_METHOD
-        || method == ETH_GET_HEADER_BY_NUMBER_METHOD
-}
+/// Block-content methods taking a `BlockId`, with the jsonrpsee object keys for that param.
+///
+/// `BlockId` also accepts the EIP-1898 object form (`{"blockNumber": "pending"}`).
+///
+/// Both tables enumerate every method of reth's `EthApi` trait that takes a block
+/// number/tag and returns block contents — see `reth-rpc-eth-api/src/core.rs`, which is
+/// the list to re-check on a reth bump.
+const BLOCK_ID_METHODS: &[(&str, &[&str])] = &[
+    (
+        ETH_GET_BLOCK_RECEIPTS_METHOD,
+        &[BLOCK_ID_OBJECT_KEY_SNAKE, BLOCK_ID_OBJECT_KEY_CAMEL],
+    ),
+    (
+        ETH_GET_BLOCK_ACCESS_LIST_METHOD,
+        &[BLOCK_ID_OBJECT_KEY_SNAKE, BLOCK_ID_OBJECT_KEY_CAMEL],
+    ),
+    (ETH_GET_BLOCK_ACCESS_LIST_RAW_METHOD, &[BLOCK_OBJECT_KEY]),
+];
+
+/// Block-content methods taking a `BlockNumberOrTag`, with the jsonrpsee object key for
+/// that param.
+const BLOCK_TAG_METHODS: &[(&str, &str)] = &[
+    (ETH_GET_BLOCK_BY_NUMBER_METHOD, BLOCK_NUMBER_OBJECT_KEY),
+    (
+        ETH_GET_BLOCK_TX_COUNT_BY_NUMBER_METHOD,
+        BLOCK_NUMBER_OBJECT_KEY,
+    ),
+    (
+        ETH_GET_TX_BY_BLOCK_NUMBER_AND_INDEX_METHOD,
+        BLOCK_NUMBER_OBJECT_KEY,
+    ),
+    (
+        ETH_GET_RAW_TX_BY_BLOCK_NUMBER_AND_INDEX_METHOD,
+        BLOCK_NUMBER_OBJECT_KEY,
+    ),
+    (
+        ETH_GET_UNCLE_COUNT_BY_BLOCK_NUMBER_METHOD,
+        BLOCK_NUMBER_OBJECT_KEY,
+    ),
+    (
+        ETH_GET_UNCLE_BY_BLOCK_NUMBER_AND_INDEX_METHOD,
+        BLOCK_NUMBER_OBJECT_KEY,
+    ),
+    (
+        ETH_GET_BLOCK_ACCESS_LIST_BY_BLOCK_NUMBER_METHOD,
+        BLOCK_NUMBER_OBJECT_KEY,
+    ),
+    (
+        ETH_GET_HEADER_BY_NUMBER_METHOD,
+        BLOCK_HEADER_NUMBER_OBJECT_KEY,
+    ),
+];
 
 /// Returns true if the request queries pending-block state via a block number/tag parameter.
 ///
@@ -1408,26 +1274,16 @@ fn is_pending_block_method(method: &str) -> bool {
 /// even when `--rpc.pending-block=none` is set.  Intercepting at the middleware layer
 /// guarantees a consistent `null` response regardless of consensus-engine state.
 fn is_pending_block_query(req: &Request<'_>) -> bool {
-    if !is_pending_block_method(req.method_name()) {
-        return false;
-    }
+    let method = req.method_name();
     let params = req.params();
-    // eth_getBlockReceipts accepts BlockId: handles string tags and EIP-1898 object form
-    // ({"blockNumber": "pending"}).  All other methods accept BlockNumberOrTag.
-    if req.method_name() == ETH_GET_BLOCK_RECEIPTS_METHOD {
-        return extract_param::<BlockId>(
-            params,
-            &[BLOCK_ID_OBJECT_KEY_SNAKE, BLOCK_ID_OBJECT_KEY_CAMEL],
-        )
-        .is_some_and(|id| id.is_pending());
+    if let Some((_, keys)) = BLOCK_ID_METHODS.iter().find(|(m, _)| *m == method) {
+        return extract_param::<BlockId>(params, keys).is_some_and(|id| id.is_pending());
     }
-    // Object key for named params — coupled to jsonrpsee proc-macro field names.
-    let key = if req.method_name() == ETH_GET_HEADER_BY_NUMBER_METHOD {
-        BLOCK_HEADER_NUMBER_OBJECT_KEY
-    } else {
-        BLOCK_NUMBER_OBJECT_KEY
-    };
-    extract_param::<BlockNumberOrTag>(params, &[key]).is_some_and(|t| t.is_pending())
+    if let Some((_, key)) = BLOCK_TAG_METHODS.iter().find(|(m, _)| *m == method) {
+        return extract_param::<BlockNumberOrTag>(params, &[key])
+            .is_some_and(|tag| tag.is_pending());
+    }
+    false
 }
 
 /// Extracts and deserializes the first positional or named RPC param.
@@ -1779,6 +1635,20 @@ mod tests {
         assert_eq!(
             response.as_error_code().unwrap(),
             PENDING_TX_SUBSCRIPTION_ERROR_CODE
+        );
+    }
+
+    #[tokio::test]
+    async fn test_enabled_blocks_pending_transactions() {
+        let middleware = NoPendingTransactionsRpcMiddleware::new(MockRpcService);
+        let params = RawValue::from_string(r#"[]"#.to_string()).unwrap();
+        let request = create_request_with_params(ETH_PENDING_TRANSACTIONS_METHOD, params, 1);
+        let response = middleware.call(request).await;
+
+        assert_eq!(
+            response.as_error_code(),
+            Some(PENDING_TX_SUBSCRIPTION_ERROR_CODE),
+            "filter_pending_txs=true should block eth_pendingTransactions"
         );
     }
 
@@ -2144,6 +2014,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_enabled_batch_blocks_pending_transactions() {
+        let middleware = NoPendingTransactionsRpcMiddleware::new(MockRpcService);
+        let batch = Batch::from(vec![
+            Ok(BatchEntry::Call(create_request_with_params(
+                "eth_blockNumber",
+                RawValue::from_string("[]".to_string()).unwrap(),
+                1,
+            ))),
+            Ok(BatchEntry::Call(create_request_with_params(
+                ETH_PENDING_TRANSACTIONS_METHOD,
+                RawValue::from_string(r#"[]"#.to_string()).unwrap(),
+                2,
+            ))),
+        ]);
+        let response = middleware.batch(batch).await;
+        let json = response.into_json();
+        let responses: Vec<serde_json::Value> = serde_json::from_str(json.get()).unwrap();
+
+        assert!(responses[0].get("result").is_some());
+        assert_eq!(
+            responses[1]["error"]["code"].as_i64().unwrap(),
+            PENDING_TX_SUBSCRIPTION_ERROR_CODE as i64
+        );
+    }
+
+    #[tokio::test]
     async fn test_enabled_batch_pending_block_returns_null() {
         let middleware = NoPendingTransactionsRpcMiddleware::new(MockRpcService);
         let batch = Batch::from(vec![
@@ -2365,6 +2261,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_disabled_allows_pending_transactions() {
+        let layer = ArcRpcLayer {
+            filter_pending_txs: false,
+            ..Default::default()
+        };
+        let middleware = layer.layer(MockRpcService);
+        let params = RawValue::from_string(r#"[]"#.to_string()).unwrap();
+        let request = create_request_with_params(ETH_PENDING_TRANSACTIONS_METHOD, params, 101);
+        let response = middleware.call(request).await;
+        let json: serde_json::Value = serde_json::from_str(response.into_json().get()).unwrap();
+        assert_eq!(
+            json["result"], "success",
+            "filter_pending_txs=false should forward eth_pendingTransactions"
+        );
+    }
+
+    #[tokio::test]
     async fn test_disabled_allows_pool_lookup() {
         let layer = ArcRpcLayer {
             filter_pending_txs: false,
@@ -2424,6 +2337,10 @@ mod tests {
             ETH_GET_TX_BY_BLOCK_NUMBER_AND_INDEX_METHOD,
             ETH_GET_RAW_TX_BY_BLOCK_NUMBER_AND_INDEX_METHOD,
             ETH_GET_UNCLE_COUNT_BY_BLOCK_NUMBER_METHOD,
+            ETH_GET_UNCLE_BY_BLOCK_NUMBER_AND_INDEX_METHOD,
+            ETH_GET_BLOCK_ACCESS_LIST_BY_BLOCK_NUMBER_METHOD,
+            ETH_GET_BLOCK_ACCESS_LIST_METHOD,
+            ETH_GET_BLOCK_ACCESS_LIST_RAW_METHOD,
         ];
         for method in methods {
             let params = RawValue::from_string(r#"["pending"]"#.to_string()).unwrap();
@@ -2455,7 +2372,10 @@ mod tests {
     #[test]
     fn test_arc_rpc_layer_default_max_batch_entries() {
         let layer = ArcRpcLayer::default();
-        assert_eq!(layer.max_batch_entries, ARC_RPC_MAX_BATCH_ENTRIES_DEFAULT);
+        assert_eq!(
+            layer.limits.max_batch_entries,
+            ARC_RPC_MAX_BATCH_ENTRIES_DEFAULT
+        );
     }
 
     // ── BatchSizeLimitMiddleware ────────────────────────────────────────
@@ -2537,7 +2457,10 @@ mod tests {
         // an oversized batch is rejected before the pending-tx filter iterates entries.
         let layer = ArcRpcLayer {
             filter_pending_txs: true,
-            max_batch_entries: nz(2),
+            limits: ArcRpcLimits {
+                max_batch_entries: nz(2),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let middleware = layer.layer(MockRpcService);
@@ -2556,7 +2479,10 @@ mod tests {
         // the pending-tx filter (the other half of the composition).
         let layer = ArcRpcLayer {
             filter_pending_txs: false,
-            max_batch_entries: nz(2),
+            limits: ArcRpcLimits {
+                max_batch_entries: nz(2),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let middleware = layer.layer(MockRpcService);
@@ -3066,8 +2992,11 @@ mod tests {
         // count before anything parses its params. Swapping the two layers
         // would answer -32602 here instead of -32600.
         let layer = ArcRpcLayer {
-            max_batch_entries: nz(2),
-            call_many_limits: limits(100),
+            limits: ArcRpcLimits {
+                max_batch_entries: nz(2),
+                call_many: limits(100),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let middleware = layer.layer(MockRpcService);
@@ -3129,11 +3058,11 @@ mod tests {
     fn test_arc_rpc_layer_default_call_many_limits() {
         let layer = ArcRpcLayer::default();
         assert_eq!(
-            layer.call_many_limits.max_calls,
+            layer.limits.call_many.max_calls,
             ARC_RPC_MAX_CALL_MANY_CALLS_DEFAULT
         );
         assert_eq!(
-            layer.call_many_limits.max_state_overrides,
+            layer.limits.call_many.max_state_overrides,
             ARC_RPC_MAX_CALL_MANY_STATE_OVERRIDES_DEFAULT
         );
     }
@@ -3142,7 +3071,10 @@ mod tests {
     async fn test_call_many_cap_applies_through_layer() {
         // The cap must survive composition into the full ArcRpcLayer stack.
         let layer = ArcRpcLayer {
-            call_many_limits: limits(2),
+            limits: ArcRpcLimits {
+                call_many: limits(2),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let middleware = layer.layer(MockRpcService);
@@ -3167,7 +3099,10 @@ mod tests {
             })
             .unwrap();
         let layer = ArcRpcLayer {
-            call_many_limits: limits(1),
+            limits: ArcRpcLimits {
+                call_many: limits(1),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let server = jsonrpsee::server::Server::builder()
@@ -3231,294 +3166,6 @@ mod tests {
         );
 
         handle.stop().unwrap();
-    }
-
-    // ── RpcGasCapMiddleware ─────────────────────────────────
-
-    const TEST_GAS_CAP: u64 = 30_000_000;
-    const AT_CAP_HEX: &str = "0x1c9c380";
-    const ABOVE_CAP_HEX: &str = "0x1c9c381";
-
-    /// Builds a params frame carrying a gas limit of the given hex.
-    type GasLimitShape = fn(&str) -> String;
-
-    /// Every argument position, in each params form, where a handler runs a gas
-    /// limit that Reth does not cap.
-    const GAS_LIMIT_SHAPES: [(&str, &str, GasLimitShape); 13] = [
-        (
-            "eth_createAccessList positional",
-            ETH_CREATE_ACCESS_LIST_METHOD,
-            |gas| format!(r#"[{{"gas":"{gas}"}},"latest"]"#),
-        ),
-        (
-            "eth_createAccessList named",
-            ETH_CREATE_ACCESS_LIST_METHOD,
-            |gas| format!(r#"{{"request":{{"gas":"{gas}"}}}}"#),
-        ),
-        ("eth_call positional", ETH_CALL_METHOD, |gas| {
-            format!(r#"[{{}},"latest",null,{{"gasLimit":"{gas}"}}]"#)
-        }),
-        ("eth_call named", ETH_CALL_METHOD, |gas| {
-            format!(r#"{{"request":{{}},"block_overrides":{{"gasLimit":"{gas}"}}}}"#)
-        }),
-        ("eth_call named camelCase", ETH_CALL_METHOD, |gas| {
-            format!(r#"{{"request":{{}},"blockOverrides":{{"gasLimit":"{gas}"}}}}"#)
-        }),
-        ("trace_call positional", TRACE_CALL_METHOD, |gas| {
-            format!(r#"[{{}},["trace"],"latest",null,{{"gasLimit":"{gas}"}}]"#)
-        }),
-        ("trace_call named", TRACE_CALL_METHOD, |gas| {
-            format!(
-                r#"{{"call":{{}},"trace_types":["trace"],"block_overrides":{{"gasLimit":"{gas}"}}}}"#
-            )
-        }),
-        (
-            "eth_callMany positional, second bundle",
-            ETH_CALL_MANY_METHOD,
-            |gas| {
-                format!(
-                    r#"[[{{"transactions":[{{}}]}},{{"transactions":[{{}}],"blockOverride":{{"gasLimit":"{gas}"}}}}]]"#
-                )
-            },
-        ),
-        ("eth_callMany named", ETH_CALL_MANY_METHOD, |gas| {
-            format!(
-                r#"{{"bundles":[{{"transactions":[{{}}],"blockOverride":{{"gasLimit":"{gas}"}}}}]}}"#
-            )
-        }),
-        (
-            "debug_traceCall positional",
-            DEBUG_TRACE_CALL_METHOD,
-            |gas| format!(r#"[{{}},"latest",{{"blockOverrides":{{"gasLimit":"{gas}"}}}}]"#),
-        ),
-        ("debug_traceCall named", DEBUG_TRACE_CALL_METHOD, |gas| {
-            format!(r#"{{"request":{{}},"opts":{{"blockOverrides":{{"gasLimit":"{gas}"}}}}}}"#)
-        }),
-        (
-            "debug_traceCallMany positional",
-            DEBUG_TRACE_CALL_MANY_METHOD,
-            |gas| {
-                format!(
-                    r#"[[{{"transactions":[{{}}],"blockOverride":{{"gasLimit":"{gas}"}}}}],null,null]"#
-                )
-            },
-        ),
-        (
-            "debug_traceCallMany named",
-            DEBUG_TRACE_CALL_MANY_METHOD,
-            |gas| {
-                format!(
-                    r#"{{"bundles":[{{"transactions":[{{}}],"blockOverride":{{"gasLimit":"{gas}"}}}}]}}"#
-                )
-            },
-        ),
-    ];
-
-    fn gas_cap_middleware(rpc_gas_cap: u64) -> RpcGasCapMiddleware<MockRpcService> {
-        RpcGasCapMiddleware::new(MockRpcService, rpc_gas_cap)
-    }
-
-    fn raw_request(method: &str, params: &str, id: u64) -> Request<'static> {
-        create_request_with_params(
-            method,
-            RawValue::from_string(params.to_string()).unwrap(),
-            id,
-        )
-    }
-
-    /// Asserts the guard's rejection, naming the method, the gas limit and the flag.
-    fn assert_gas_cap_rejected(response: MethodResponse, method: &str, label: &str) {
-        assert_eq!(
-            response.as_error_code(),
-            Some(RPC_GAS_CAP_REJECTED_ERROR_CODE),
-            "{label}: a gas limit above the cap must be rejected"
-        );
-        let json: serde_json::Value = serde_json::from_str(response.into_json().get()).unwrap();
-        let message = json["error"]["message"].as_str().unwrap_or("").to_string();
-        for fragment in [method, "30000001", "30000000", "--rpc.gascap"] {
-            assert!(
-                message.contains(fragment),
-                "{label}: error message should contain {fragment:?}; got: {message}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_rpc_gas_cap_above_cap_rejected_in_every_shape() {
-        for (label, method, build_params) in GAS_LIMIT_SHAPES {
-            let request = raw_request(method, &build_params(ABOVE_CAP_HEX), 1);
-            let response = gas_cap_middleware(TEST_GAS_CAP).call(request).await;
-            assert_gas_cap_rejected(response, method, label);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_rpc_gas_cap_at_cap_passes_in_every_shape() {
-        for (label, method, build_params) in GAS_LIMIT_SHAPES {
-            let request = raw_request(method, &build_params(AT_CAP_HEX), 1);
-            let response = gas_cap_middleware(TEST_GAS_CAP).call(request).await;
-            assert_eq!(
-                result_of(response),
-                serde_json::json!("success"),
-                "{label}: a gas limit at the cap must reach the handler"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_rpc_gas_cap_check_disabled_by_zero_cap() {
-        for (label, method, build_params) in GAS_LIMIT_SHAPES {
-            let request = raw_request(method, &build_params(ABOVE_CAP_HEX), 1);
-            let response = gas_cap_middleware(0).call(request).await;
-            assert_eq!(
-                result_of(response),
-                serde_json::json!("success"),
-                "{label}: a zero cap means Reth is uncapped, so the guard must not apply"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_rpc_gas_cap_ignored_where_the_handler_ignores_it() {
-        let cases = [
-            (
-                "debug_traceCallMany opts",
-                DEBUG_TRACE_CALL_MANY_METHOD,
-                format!(
-                    r#"[[{{"transactions":[{{}}]}}],null,{{"blockOverrides":{{"gasLimit":"{ABOVE_CAP_HEX}"}}}}]"#
-                ),
-            ),
-            (
-                "eth_call fifth positional",
-                ETH_CALL_METHOD,
-                format!(r#"[{{}},"latest",null,null,{{"gasLimit":"{ABOVE_CAP_HEX}"}}]"#),
-            ),
-            (
-                "eth_call key of another method",
-                ETH_CALL_METHOD,
-                format!(
-                    r#"{{"request":{{}},"opts":{{"blockOverrides":{{"gasLimit":"{ABOVE_CAP_HEX}"}}}}}}"#
-                ),
-            ),
-            (
-                "method without block overrides",
-                "eth_estimateGas",
-                format!(r#"[{{}},"latest",null,{{"gasLimit":"{ABOVE_CAP_HEX}"}}]"#),
-            ),
-            (
-                "eth_createAccessList block override",
-                ETH_CREATE_ACCESS_LIST_METHOD,
-                format!(r#"[{{}},"latest",null,{{"gasLimit":"{ABOVE_CAP_HEX}"}}]"#),
-            ),
-            (
-                "eth_call request gas, which Reth caps itself",
-                ETH_CALL_METHOD,
-                format!(r#"[{{"gas":"{ABOVE_CAP_HEX}"}},"latest"]"#),
-            ),
-        ];
-        for (label, method, params) in cases {
-            let response = gas_cap_middleware(TEST_GAS_CAP)
-                .call(raw_request(method, &params, 1))
-                .await;
-            assert_eq!(
-                result_of(response),
-                serde_json::json!("success"),
-                "{label}: a gas limit the handler caps or never applies must not be rejected"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_rpc_gas_cap_not_hidden_by_unread_malformed_key() {
-        // The handler ignores a key its method does not take, so a malformed one
-        // must not make the guard give up on the override it does take.
-        let params = format!(
-            r#"{{"request":{{}},"opts":1,"bundles":"x","block_overrides":{{"gasLimit":"{ABOVE_CAP_HEX}"}}}}"#
-        );
-        let response = gas_cap_middleware(TEST_GAS_CAP)
-            .call(raw_request(ETH_CALL_METHOD, &params, 1))
-            .await;
-        assert_gas_cap_rejected(response, ETH_CALL_METHOD, "eth_call named");
-    }
-
-    #[tokio::test]
-    async fn test_rpc_gas_cap_unreadable_params_forwarded() {
-        // The guard reads the handler's own types, so the handler rejects these too.
-        let cases = [
-            (
-                "non-hex gasLimit",
-                r#"[{},"latest",null,{"gasLimit":"lots"}]"#,
-            ),
-            (
-                "both spellings",
-                r#"{"request":{},"block_overrides":{},"blockOverrides":{"gasLimit":"0x1c9c381"}}"#,
-            ),
-            ("scalar params", r#""eth_call""#),
-        ];
-        for (label, params) in cases {
-            let response = gas_cap_middleware(TEST_GAS_CAP)
-                .call(raw_request(ETH_CALL_METHOD, params, 1))
-                .await;
-            assert_eq!(
-                result_of(response),
-                serde_json::json!("success"),
-                "{label}: unreadable params must reach the handler"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_rpc_gas_cap_rejects_only_the_offending_batch_entry() {
-        let over = format!(r#"[{{}},"latest",null,{{"gasLimit":"{ABOVE_CAP_HEX}"}}]"#);
-        let under = format!(r#"[{{}},"latest",null,{{"gasLimit":"{AT_CAP_HEX}"}}]"#);
-        let batch = Batch::from(vec![
-            Ok(BatchEntry::Call(raw_request(ETH_CALL_METHOD, &under, 1))),
-            Ok(BatchEntry::Call(raw_request(ETH_CALL_METHOD, &over, 2))),
-            Ok(make_call_entry("eth_blockNumber", 3)),
-        ]);
-        let response = gas_cap_middleware(TEST_GAS_CAP).batch(batch).await;
-        let responses: Vec<serde_json::Value> =
-            serde_json::from_str(response.into_json().get()).unwrap();
-        assert_eq!(responses.len(), 3);
-        assert_eq!(responses[0]["result"], "success");
-        assert_eq!(
-            responses[1]["error"]["code"],
-            RPC_GAS_CAP_REJECTED_ERROR_CODE
-        );
-        assert_eq!(responses[1]["id"], 2);
-        assert_eq!(responses[2]["result"], "success");
-    }
-
-    #[tokio::test]
-    async fn test_arc_rpc_layer_applies_its_rpc_gas_cap() {
-        let layer = ArcRpcLayer {
-            rpc_gas_cap: TEST_GAS_CAP,
-            ..Default::default()
-        };
-        let middleware = layer.layer(MockRpcService);
-        let (label, method, build_params) = GAS_LIMIT_SHAPES[0];
-        let response = middleware
-            .call(raw_request(method, &build_params(ABOVE_CAP_HEX), 1))
-            .await;
-        assert_gas_cap_rejected(response, method, label);
-    }
-
-    #[tokio::test]
-    async fn test_arc_rpc_layer_call_many_budget_still_sees_the_whole_batch() {
-        // The gas guard forwards a batch per entry, so it must sit inside the
-        // eth_callMany cap: two entries within the budget each exceed it together.
-        let layer = ArcRpcLayer {
-            call_many_limits: limits(3),
-            ..Default::default()
-        };
-        let response = layer
-            .layer(MockRpcService)
-            .batch(Batch::from(vec![
-                Ok(call_many_entry(&[2], 1)),
-                Ok(call_many_entry(&[2], 2)),
-            ]))
-            .await;
-        assert_call_many_rejected(response, &["call count 2", "3 allowed per request"]);
     }
 
     // ── forward_batch_with_guard ────────────────────────────────────────
@@ -3997,7 +3644,7 @@ mod tests {
 
     // ── Case-insensitive "pending" tag + additional block-content methods ──
     //
-    // All six block-content methods accept a block number/tag as first param.
+    // Every block-content method accepts a block number/tag as first param.
     // When that tag is "pending" (any case) the middleware returns null.
 
     #[tokio::test]
@@ -4025,6 +3672,18 @@ mod tests {
             (ETH_GET_HEADER_BY_NUMBER_METHOD, "pending"),
             (ETH_GET_HEADER_BY_NUMBER_METHOD, "Pending"),
             (ETH_GET_HEADER_BY_NUMBER_METHOD, "PENDING"),
+            (ETH_GET_UNCLE_BY_BLOCK_NUMBER_AND_INDEX_METHOD, "pending"),
+            (ETH_GET_UNCLE_BY_BLOCK_NUMBER_AND_INDEX_METHOD, "Pending"),
+            (ETH_GET_UNCLE_BY_BLOCK_NUMBER_AND_INDEX_METHOD, "PENDING"),
+            (ETH_GET_BLOCK_ACCESS_LIST_BY_BLOCK_NUMBER_METHOD, "pending"),
+            (ETH_GET_BLOCK_ACCESS_LIST_BY_BLOCK_NUMBER_METHOD, "Pending"),
+            (ETH_GET_BLOCK_ACCESS_LIST_BY_BLOCK_NUMBER_METHOD, "PENDING"),
+            (ETH_GET_BLOCK_ACCESS_LIST_METHOD, "pending"),
+            (ETH_GET_BLOCK_ACCESS_LIST_METHOD, "Pending"),
+            (ETH_GET_BLOCK_ACCESS_LIST_METHOD, "PENDING"),
+            (ETH_GET_BLOCK_ACCESS_LIST_RAW_METHOD, "pending"),
+            (ETH_GET_BLOCK_ACCESS_LIST_RAW_METHOD, "Pending"),
+            (ETH_GET_BLOCK_ACCESS_LIST_RAW_METHOD, "PENDING"),
         ];
         for (method, tag) in cases {
             let params = RawValue::from_string(format!("[\"{tag}\"]")).unwrap();
@@ -4058,6 +3717,16 @@ mod tests {
             ),
             (ETH_GET_UNCLE_COUNT_BY_BLOCK_NUMBER_METHOD, r#"["latest"]"#),
             (ETH_GET_HEADER_BY_NUMBER_METHOD, r#"["latest"]"#),
+            (
+                ETH_GET_UNCLE_BY_BLOCK_NUMBER_AND_INDEX_METHOD,
+                r#"["0x1", "0x0"]"#,
+            ),
+            (
+                ETH_GET_BLOCK_ACCESS_LIST_BY_BLOCK_NUMBER_METHOD,
+                r#"["latest"]"#,
+            ),
+            (ETH_GET_BLOCK_ACCESS_LIST_METHOD, r#"["latest"]"#),
+            (ETH_GET_BLOCK_ACCESS_LIST_RAW_METHOD, r#"["latest"]"#),
         ];
         for (method, params_json) in cases {
             let params = RawValue::from_string(params_json.to_string()).unwrap();
@@ -4085,7 +3754,7 @@ mod tests {
     async fn test_object_params_pending_block_returns_null() {
         let middleware = NoPendingTransactionsRpcMiddleware::new(MockRpcService);
         let cases: &[(&str, &str)] = &[
-            // Five methods use "number" key
+            // Most methods use the "number" key
             (
                 ETH_GET_BLOCK_BY_NUMBER_METHOD,
                 r#"{"number": "pending", "full": false}"#,
@@ -4106,9 +3775,31 @@ mod tests {
                 ETH_GET_UNCLE_COUNT_BY_BLOCK_NUMBER_METHOD,
                 r#"{"number": "pending"}"#,
             ),
-            // eth_getBlockReceipts uses "block_id" (snake) or "blockId" (camel)
+            (
+                ETH_GET_UNCLE_BY_BLOCK_NUMBER_AND_INDEX_METHOD,
+                r#"{"number": "pending", "index": "0x0"}"#,
+            ),
+            (
+                ETH_GET_BLOCK_ACCESS_LIST_BY_BLOCK_NUMBER_METHOD,
+                r#"{"number": "pending"}"#,
+            ),
+            // eth_getBlockReceipts and eth_getBlockAccessList use "block_id" (snake) or
+            // "blockId" (camel)
             (ETH_GET_BLOCK_RECEIPTS_METHOD, r#"{"block_id": "pending"}"#),
             (ETH_GET_BLOCK_RECEIPTS_METHOD, r#"{"blockId": "pending"}"#),
+            (
+                ETH_GET_BLOCK_ACCESS_LIST_METHOD,
+                r#"{"block_id": "pending"}"#,
+            ),
+            (
+                ETH_GET_BLOCK_ACCESS_LIST_METHOD,
+                r#"{"blockId": "pending"}"#,
+            ),
+            // eth_getBlockAccessListRaw uses "block" (Reth's proc-macro arg name)
+            (
+                ETH_GET_BLOCK_ACCESS_LIST_RAW_METHOD,
+                r#"{"block": "pending"}"#,
+            ),
             // eth_getHeaderByNumber uses "hash" (Reth's proc-macro arg name)
             (ETH_GET_HEADER_BY_NUMBER_METHOD, r#"{"hash": "pending"}"#),
             // Case-insensitive variant via object params — guards that BlockNumberOrTag deserialization lowercases tags
@@ -4143,6 +3834,18 @@ mod tests {
             ),
             (ETH_GET_BLOCK_RECEIPTS_METHOD, r#"{"block_id": "latest"}"#),
             (ETH_GET_HEADER_BY_NUMBER_METHOD, r#"{"hash": "latest"}"#),
+            (
+                ETH_GET_BLOCK_ACCESS_LIST_BY_BLOCK_NUMBER_METHOD,
+                r#"{"number": "latest"}"#,
+            ),
+            (
+                ETH_GET_BLOCK_ACCESS_LIST_METHOD,
+                r#"{"block_id": "latest"}"#,
+            ),
+            (
+                ETH_GET_BLOCK_ACCESS_LIST_RAW_METHOD,
+                r#"{"block": "latest"}"#,
+            ),
             // Unknown field → passes through (Reth returns parse error, not middleware)
             (ETH_GET_BLOCK_BY_NUMBER_METHOD, r#"{"garbage": "pending"}"#),
         ];
@@ -4164,56 +3867,93 @@ mod tests {
 
     // ── EIP-1898 BlockId object form ────────────────────────────────────
     //
-    // eth_getBlockReceipts accepts BlockId, which allows an EIP-1898 object
-    // form in addition to the plain string form.  {"blockNumber": "pending"}
-    // deserializes to BlockId::Number(Pending) and must also be intercepted.
+    // eth_getBlockReceipts, eth_getBlockAccessList and eth_getBlockAccessListRaw accept
+    // BlockId, which allows an EIP-1898 object form in addition to the plain string form.
+    // {"blockNumber": "pending"} deserializes to BlockId::Number(Pending) and must also be
+    // intercepted.
 
     #[tokio::test]
-    async fn test_eip1898_block_receipts_pending_returns_null() {
+    async fn test_eip1898_block_id_methods_pending_returns_null() {
         let middleware = NoPendingTransactionsRpcMiddleware::new(MockRpcService);
-        let cases: &[&str] = &[
+        let cases: &[(&str, &str)] = &[
             // Array-style: element is an EIP-1898 object
-            r#"[{"blockNumber": "pending"}]"#,
+            (
+                ETH_GET_BLOCK_RECEIPTS_METHOD,
+                r#"[{"blockNumber": "pending"}]"#,
+            ),
             // Named params (snake_case key) with EIP-1898 value
-            r#"{"block_id": {"blockNumber": "pending"}}"#,
+            (
+                ETH_GET_BLOCK_RECEIPTS_METHOD,
+                r#"{"block_id": {"blockNumber": "pending"}}"#,
+            ),
             // Named params (camelCase key) with EIP-1898 value
-            r#"{"blockId": {"blockNumber": "pending"}}"#,
+            (
+                ETH_GET_BLOCK_RECEIPTS_METHOD,
+                r#"{"blockId": {"blockNumber": "pending"}}"#,
+            ),
+            (
+                ETH_GET_BLOCK_ACCESS_LIST_METHOD,
+                r#"[{"blockNumber": "pending"}]"#,
+            ),
+            (
+                ETH_GET_BLOCK_ACCESS_LIST_METHOD,
+                r#"{"block_id": {"blockNumber": "pending"}}"#,
+            ),
+            (
+                ETH_GET_BLOCK_ACCESS_LIST_RAW_METHOD,
+                r#"[{"blockNumber": "pending"}]"#,
+            ),
+            (
+                ETH_GET_BLOCK_ACCESS_LIST_RAW_METHOD,
+                r#"{"block": {"blockNumber": "pending"}}"#,
+            ),
         ];
-        for params_json in cases {
+        for (method, params_json) in cases {
             let params = RawValue::from_string(params_json.to_string()).unwrap();
-            let request = create_request_with_params(ETH_GET_BLOCK_RECEIPTS_METHOD, params, 1);
+            let request = create_request_with_params(method, params, 1);
             let response = middleware.call(request).await;
             assert!(
                 response.as_error_code().is_none(),
-                "eth_getBlockReceipts EIP-1898 pending should not error"
+                "{method} EIP-1898 pending should not error"
             );
             let json: serde_json::Value = serde_json::from_str(response.into_json().get()).unwrap();
             assert!(
                 json["result"].is_null(),
-                "eth_getBlockReceipts with EIP-1898 pending ({params_json}) should return null"
+                "{method} with EIP-1898 pending ({params_json}) should return null"
             );
         }
     }
 
     #[tokio::test]
-    async fn test_eip1898_block_receipts_non_pending_passes_through() {
+    async fn test_eip1898_block_id_methods_non_pending_passes_through() {
         let middleware = NoPendingTransactionsRpcMiddleware::new(MockRpcService);
-        let cases: &[&str] = &[
-            r#"[{"blockNumber": "0x1"}]"#,
-            r#"{"block_id": {"blockNumber": "0x1"}}"#,
+        let cases: &[(&str, &str)] = &[
+            (ETH_GET_BLOCK_RECEIPTS_METHOD, r#"[{"blockNumber": "0x1"}]"#),
+            (
+                ETH_GET_BLOCK_RECEIPTS_METHOD,
+                r#"{"block_id": {"blockNumber": "0x1"}}"#,
+            ),
+            (
+                ETH_GET_BLOCK_ACCESS_LIST_METHOD,
+                r#"{"block_id": {"blockNumber": "0x1"}}"#,
+            ),
+            (
+                ETH_GET_BLOCK_ACCESS_LIST_RAW_METHOD,
+                r#"{"block": {"blockNumber": "0x1"}}"#,
+            ),
         ];
-        for params_json in cases {
+        for (method, params_json) in cases {
             let params = RawValue::from_string(params_json.to_string()).unwrap();
-            let request = create_request_with_params(ETH_GET_BLOCK_RECEIPTS_METHOD, params, 1);
+            let request = create_request_with_params(method, params, 1);
             let response = middleware.call(request).await;
             assert!(
                 response.as_error_code().is_none(),
-                "eth_getBlockReceipts EIP-1898 non-pending should pass through"
+                "{method} EIP-1898 non-pending should pass through"
             );
             let json: serde_json::Value = serde_json::from_str(response.into_json().get()).unwrap();
             assert_eq!(
                 json["result"], "success",
-                "eth_getBlockReceipts with EIP-1898 non-pending ({params_json}) should reach inner service"
+                "{method} with EIP-1898 non-pending ({params_json}) should reach inner service"
             );
         }
     }
@@ -4298,9 +4038,14 @@ mod tests {
     }
 
     /// Client pointed at a one-shot listener that answers with `status` and an
-    /// empty body. `Asserter` can only produce JSON-RPC error payloads, so an
-    /// HTTP-status failure needs a real socket.
+    /// empty body.
     async fn status_upstream(status: u16) -> RpcClient {
+        http_upstream(status, "").await
+    }
+
+    /// Relay client pointed at a one-shot listener that answers with `status`
+    /// and `body`. `Asserter` bypasses HTTP, so status handling needs a real socket.
+    async fn http_upstream(status: u16, body: &'static str) -> RpcClient {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -4312,12 +4057,14 @@ mod tests {
             let mut buf = [0u8; 4096];
             let _ = stream.read(&mut buf).await;
             let response = format!(
-                "HTTP/1.1 {status} Status\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                "HTTP/1.1 {status} Status\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
             );
             let _ = stream.write_all(response.as_bytes()).await;
             let _ = stream.flush().await;
         });
-        RpcClient::new_http(url.parse().unwrap())
+        relay_client(reqwest::Client::new(), url.parse().unwrap())
     }
 
     /// Client pointed at a listener that accepts the connection and never answers,
@@ -4401,6 +4148,73 @@ mod tests {
             "cursor must name the upstream that delivered"
         );
         assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    #[rstest::rstest]
+    #[case::jsonrpsee_internal_error(
+        500,
+        r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"},"id":null}"#
+    )]
+    #[case::gateway_rate_limit(
+        429,
+        r#"{"jsonrpc":"2.0","error":{"code":-32005,"message":"rate limited"},"id":0}"#
+    )]
+    #[case::gateway_unavailable(
+        503,
+        r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"overloaded"},"id":0}"#
+    )]
+    #[tokio::test]
+    async fn relay_fails_over_past_fault_status_with_json_rpc_body(
+        #[case] status: u16,
+        #[case] body: &'static str,
+    ) {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mw = TxRelayMiddleware {
+            service: CountingRpcService(counter.clone()),
+            relays: relays_with(vec![
+                http_upstream(status, body).await,
+                mock_upstream("0xsecond"),
+            ]),
+        };
+        let resp = mw.call(send_raw_tx_request(RAW_TX_HEX, 1)).await;
+        assert_eq!(
+            result_of(resp),
+            serde_json::json!("0xsecond"),
+            "HTTP {status} must fail over even when the body is a JSON-RPC error"
+        );
+        assert_eq!(mw.relays.sticky.load(Ordering::Relaxed), 1);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn relay_returns_json_rpc_rejection_from_http_200_without_failover() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mw = TxRelayMiddleware {
+            service: CountingRpcService(counter.clone()),
+            relays: relays_with(vec![
+                unreachable_upstream(),
+                http_upstream(
+                    200,
+                    r#"{"jsonrpc":"2.0","error":{"code":-32003,"message":"nonce too low"},"id":0}"#,
+                )
+                .await,
+                mock_upstream("0xthird"),
+            ]),
+        };
+        let resp = mw.call(send_raw_tx_request(RAW_TX_HEX, 1)).await;
+        assert_eq!(resp.as_error_code(), Some(-32003));
+        let json: serde_json::Value = serde_json::from_str(resp.into_json().get()).unwrap();
+        assert_eq!(json["error"]["message"], "nonce too low");
+        assert_eq!(
+            mw.relays.sticky.load(Ordering::Relaxed),
+            1,
+            "cursor must name the upstream that answered"
+        );
+        assert_eq!(
+            counter.load(Ordering::Relaxed),
+            0,
+            "rejected tx must not be added locally"
+        );
     }
 
     #[tokio::test]
@@ -4633,10 +4447,7 @@ mod tests {
         let layer = ArcRpcLayer::new(
             true,
             false,
-            usize::MAX,
-            ARC_RPC_MAX_BATCH_ENTRIES_DEFAULT,
-            CallManyLimits::default(),
-            RPC_DEFAULT_GAS_CAP,
+            ArcRpcLimits::default(),
             vec!["http://127.0.0.1:1".to_string()],
             DEFAULT_TX_RELAY_TIMEOUT,
         );
@@ -4653,10 +4464,7 @@ mod tests {
         let layer = ArcRpcLayer::new(
             true,
             false,
-            usize::MAX,
-            ARC_RPC_MAX_BATCH_ENTRIES_DEFAULT,
-            CallManyLimits::default(),
-            RPC_DEFAULT_GAS_CAP,
+            ArcRpcLimits::default(),
             Vec::new(),
             DEFAULT_TX_RELAY_TIMEOUT,
         );

@@ -17,6 +17,7 @@
 //! Launched-node `trace_debankBlock` coverage for Arc system-contract mutations.
 
 use alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS;
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{address, b256, keccak256, Address, Bytes, B256, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use alloy_sol_types::{sol, SolCall, SolEvent, SolValue};

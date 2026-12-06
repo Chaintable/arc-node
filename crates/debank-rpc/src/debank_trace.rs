@@ -12,7 +12,7 @@ use alloy_primitives::{
     hex, keccak256, Address, BlockHash, BlockNumber, Bytes, Log, B256 as H256, U256,
 };
 use alloy_rlp::{RlpDecodable, RlpEncodable};
-use alloy_rpc_types_eth::Header;
+use arc_consensus_types::rpc_header::ArcRpcHeader;
 use revm::{database::BundleState, DatabaseRef};
 use revm_inspectors::tracing::{
     types::{CallKind, CallTraceNode},
@@ -243,7 +243,7 @@ impl BlockFile {
 #[serde(rename_all = "snake_case")]
 pub struct DebankOutPut {
     pub block_file: BlockFile,
-    pub header: Header,
+    pub header: ArcRpcHeader,
     pub state_diff: Bytes,
     pub validation_hash: i64,
 }
@@ -1107,7 +1107,7 @@ mod tests {
     #[test]
     fn state_diff_omits_touched_empty_nonexistent_account() {
         let address = Address::repeat_byte(0x11);
-        let mut account = Account::new_not_existing(0);
+        let mut account = Account::new_not_existing(revm::state::TransactionId::ZERO);
         account.mark_touch();
         let mut changes = revm::state::EvmState::default();
         changes.insert(address, account);

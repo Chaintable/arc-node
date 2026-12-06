@@ -21,41 +21,24 @@
 //! helper sends value, burns gas, and returns `size` bytes. CallFrom must ABI-encode that
 //! returndata from the gas it retained; when it cannot, the subcall fails with OOG and the
 //! helper's transfer is rolled back. The call trace must then report the transparent
-//! helper node as failed.
+//! helper node as failed and drop the reverted transfer log.
 
-use alloy_primitives::{address, Address, Bytes, U256};
-use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
+use alloy_network::ReceiptResponse;
+use alloy_primitives::{Bytes, U256};
 use alloy_rpc_types_trace::geth::GethTrace;
-use alloy_sol_types::{sol, SolCall};
+use alloy_sol_types::SolCall;
 use arc_execution_config::call_from::MULTICALL3_FROM_ADDRESS;
-use arc_execution_e2e::{ArcSetup, ArcTestNode, TxKind};
+use arc_execution_e2e::{ArcSetup, ArcTestNode};
 use eyre::Result;
 use rstest::rstest;
 
+use crate::helpers::call_from::{
+    allow_failure, mine_aggregate3, IMulticall3From, AMOUNT, RECIPIENT,
+};
 use crate::helpers::contracts::transfer_burn_gas_return_contract_deploy_code;
 use crate::helpers::eip7708::{assert_transfer_log, call_tracer_options};
-use crate::helpers::utils::{deploy_and_mine, send_and_mine};
+use crate::helpers::utils::deploy_and_mine;
 
-sol! {
-    interface IMulticall3From {
-        struct Call3 {
-            address target;
-            bool allowFailure;
-            bytes callData;
-        }
-
-        struct Result {
-            bool success;
-            bytes returnData;
-        }
-
-        function aggregate3(Call3[] calldata calls) external returns (Result[] memory returnData);
-    }
-}
-
-const RECIPIENT: Address = address!("0x00000000000000000000000000000000c0ffee01");
-/// 0.01 USDC in native 18-decimal units.
-const AMOUNT: u64 = 10_000_000_000_000_000;
 const TX_GAS_LIMIT: u64 = 400_000;
 
 /// The helper transfers and returns `size` bytes. 32 bytes are cheap to encode; 128,000
@@ -83,24 +66,14 @@ async fn call_from_trace_reports_final_subcall_result(
     )
     .await?;
 
-    let calldata = IMulticall3From::aggregate3Call {
-        calls: vec![IMulticall3From::Call3 {
-            target: helper,
-            allowFailure: true,
-            callData: Bytes::from(U256::from(size).to_be_bytes::<32>().to_vec()),
-        }],
-    }
-    .abi_encode();
-    let receipt = send_and_mine(
+    let receipt = mine_aggregate3(
         &mut node,
         signer,
-        TransactionRequest {
-            from: Some(sender),
-            to: Some(TxKind::Call(MULTICALL3_FROM_ADDRESS)),
-            gas: Some(TX_GAS_LIMIT),
-            input: TransactionInput::new(calldata.into()),
-            ..Default::default()
-        },
+        vec![allow_failure(
+            helper,
+            Bytes::from(U256::from(size).to_be_bytes::<32>().to_vec()),
+        )],
+        TX_GAS_LIMIT,
     )
     .await?;
 
@@ -148,5 +121,10 @@ async fn call_from_trace_reports_final_subcall_result(
     assert_eq!(transfer.from, helper);
     assert_eq!(transfer.to, Some(RECIPIENT));
     assert_eq!(transfer.value, Some(U256::from(AMOUNT)));
+    assert_eq!(
+        transfer.logs.len(),
+        usize::from(!completion_oog),
+        "transfer log should appear only when the transfer persisted"
+    );
     Ok(())
 }

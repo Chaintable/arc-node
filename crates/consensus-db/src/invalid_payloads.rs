@@ -18,10 +18,10 @@
 
 use std::fmt;
 
-use alloy_rpc_types_engine::ExecutionPayloadV3;
 use arc_consensus_types::{Address, Height, ProposalParts, Round};
 
 use arc_consensus_types::block::ConsensusBlock;
+use arc_consensus_types::payload::ArcPayload;
 
 /// Maximum number of invalid-payload records retained per height.
 ///
@@ -73,7 +73,7 @@ pub struct InvalidPayload {
     pub height: Height,
     pub round: Round,
     pub proposer_address: Address,
-    pub payload: Option<ExecutionPayloadV3>,
+    pub payload: Option<ArcPayload>,
     pub reason: String,
 }
 
@@ -132,8 +132,9 @@ impl InvalidPayload {
 
 impl fmt::Display for InvalidPayload {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let block_hash: &dyn fmt::Display = match &self.payload {
-            Some(p) => &p.payload_inner.payload_inner.block_hash,
+        let maybe_block_hash = self.payload.as_ref().map(ArcPayload::block_hash);
+        let block_hash: &dyn fmt::Display = match &maybe_block_hash {
+            Some(hash) => hash,
             None => &"<missing>",
         };
 

@@ -26,6 +26,8 @@ eyre = { workspace = true }
 hex = { workspace = true }
 humantime = { workspace = true }
 humantime-serde = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 itertools = { workspace = true }
 
 # malachite
@@ -41,14 +43,12 @@ tower-http = { workspace = true }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "json"] }
-url = { workspace = true }
 
 [dev-dependencies]
 lz4.workspace = true
 tar.workspace = true
 tempfile = { workspace = true }
 tower = { workspace = true }
-tracing-test = "0.2"
 wiremock.workspace = true
 
 [lints]

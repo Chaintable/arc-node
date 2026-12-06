@@ -22,8 +22,8 @@
 use crate::helpers::{
     balance_decr, balance_incr, check_delegatecall, check_gas_remaining, check_staticcall,
     emit_event, new_reverted_with_early_penalty, read, transfer, write, PrecompileErrorOrRevert,
-    ERR_BLOCKED_ADDRESS, ERR_EXECUTION_REVERTED, NATIVE_FIAT_TOKEN_ADDRESS,
-    PRECOMPILE_EARLY_REVERT_GAS_PENALTY, PRECOMPILE_SLOAD_GAS_COST,
+    ERR_BLOCKED_ADDRESS, ERR_EXECUTION_REVERTED, ERR_OVERFLOW, NATIVE_FIAT_TOKEN_ADDRESS,
+    PRECOMPILE_SLOAD_GAS_COST,
 };
 use crate::native_coin_control::{compute_is_blocklisted_storage_slot, UNBLOCKLISTED_STATUS};
 use crate::precompile;
@@ -55,7 +55,6 @@ const TOTAL_SUPPLY_GAS_COST: u64 = PRECOMPILE_SLOAD_GAS_COST;
 const ERR_CANNOT_MINT: &str = "Not enabled native coin minter";
 const ERR_CANNOT_BURN: &str = "Not enabled native coin burner";
 const ERR_CANNOT_TRANSFER: &str = "Not enabled for native coin transfers";
-const ERR_OVERFLOW: &str = "Arithmetic overflow";
 const ERR_ZERO_AMOUNT: &str = "Zero amount invalid";
 use crate::helpers::ERR_ZERO_ADDRESS;
 
@@ -113,11 +112,7 @@ precompile!(run_native_coin_authority, precompile_input, hardfork_flags; {
 
             // Decode arguments passed to mint function
             let (to, amount) = abi_decode_raw_borrowed::<INativeCoinAuthority::mintCall>(input)
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, reservoir, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
+                .map_err(|_| new_reverted_with_early_penalty(gas_counter, reservoir, ERR_EXECUTION_REVERTED))?;
 
             if precompile_input.caller != ALLOWED_CALLER_ADDRESS {
                 return Err(new_reverted_with_early_penalty(
@@ -205,11 +200,7 @@ precompile!(run_native_coin_authority, precompile_input, hardfork_flags; {
 
             // Decode arguments passed to burn function
             let (from, amount) = abi_decode_raw_borrowed::<INativeCoinAuthority::burnCall>(input)
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, reservoir, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
+                .map_err(|_| new_reverted_with_early_penalty(gas_counter, reservoir, ERR_EXECUTION_REVERTED))?;
 
             if precompile_input.caller != ALLOWED_CALLER_ADDRESS {
                 return Err(new_reverted_with_early_penalty(
@@ -293,11 +284,7 @@ precompile!(run_native_coin_authority, precompile_input, hardfork_flags; {
 
             // Decode arguments passed to transfer function
             let (from, to, amount) = abi_decode_raw_borrowed::<INativeCoinAuthority::transferCall>(input)
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, reservoir, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
+                .map_err(|_| new_reverted_with_early_penalty(gas_counter, reservoir, ERR_EXECUTION_REVERTED))?;
 
             if precompile_input.caller != ALLOWED_CALLER_ADDRESS {
                 return Err(new_reverted_with_early_penalty(
@@ -356,11 +343,7 @@ precompile!(run_native_coin_authority, precompile_input, hardfork_flags; {
             let mut precompile_input = precompile_input;
 
             abi_decode_raw_borrowed::<INativeCoinAuthority::totalSupplyCall>(input)
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, reservoir, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
+                .map_err(|_| new_reverted_with_early_penalty(gas_counter, reservoir, ERR_EXECUTION_REVERTED))?;
 
             // Early return if not enough gas
             check_gas_remaining(&gas_counter, reservoir, TOTAL_SUPPLY_GAS_COST)?;
@@ -1394,6 +1377,7 @@ mod tests {
                     is_static: false,
                     return_memory_offset: 0..0,
                     reservoir: 0,
+                    charged_new_account_state_gas: false,
                 };
 
                 let precompile_res = call_native_coin_authority(&mut ctx, &inputs, hardfork_flags);
@@ -1402,6 +1386,108 @@ mod tests {
                 cleanup_blocklist(&mut ctx, &tc.blocklisted_addresses);
             }
         }
+    }
+
+    /// The `precompile!` entry guards revert before any selector dispatch: calldata
+    /// shorter than a selector, and a selector no arm claims.
+    #[test]
+    fn macro_entry_guards_revert_with_early_penalty() {
+        let hardfork_flags = baseline_flags();
+
+        let cases: [(&str, Vec<u8>, &str); 2] = [
+            ("input too short", vec![0x00, 0x01, 0x02], "Input too short"),
+            (
+                "unknown selector",
+                vec![0xde, 0xad, 0xbe, 0xef],
+                "Invalid selector",
+            ),
+        ];
+
+        for (name, calldata, expected_revert) in cases {
+            let mut ctx = mock_context(hardfork_flags);
+
+            let inputs = CallInputs {
+                scheme: CallScheme::Call,
+                target_address: NATIVE_COIN_AUTHORITY_ADDRESS,
+                bytecode_address: NATIVE_COIN_AUTHORITY_ADDRESS,
+                known_bytecode: (B256::ZERO, Bytecode::default()),
+                value: CallValue::Transfer(U256::ZERO),
+                input: CallInput::Bytes(Bytes::from(calldata)),
+                gas_limit: TEST_GAS_LIMIT,
+                caller: ALLOWED_CALLER_ADDRESS,
+                is_static: false,
+                return_memory_offset: 0..0,
+                reservoir: 0,
+                charged_new_account_state_gas: false,
+            };
+
+            let result = call_native_coin_authority(&mut ctx, &inputs, hardfork_flags)
+                .expect("call should not error")
+                .expect("result should be Some");
+
+            assert!(result.is_revert(), "{name}: expected revert");
+            assert_eq!(
+                bytes_to_revert_message(result.output.as_ref()).as_deref(),
+                Some(expected_revert),
+                "{name}: revert reason"
+            );
+            assert_eq!(
+                result.gas.used(),
+                PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
+                "{name}: early-revert penalty"
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_drain_to_empty_succeeds_under_zero8() {
+        let mock_initial_supply = U256::from(1_000_000_000u64);
+        let hardfork_flags = ArcHardforkFlags::with(&[
+            ArcHardfork::Zero3,
+            ArcHardfork::Zero4,
+            ArcHardfork::Zero5,
+            ArcHardfork::Zero6,
+            ArcHardfork::Zero8,
+        ]);
+        let mut ctx = mock_context(hardfork_flags);
+        setup_initial_state(&mut ctx, mock_initial_supply);
+
+        let inputs = CallInputs {
+            scheme: CallScheme::Call,
+            target_address: NATIVE_COIN_AUTHORITY_ADDRESS,
+            bytecode_address: NATIVE_COIN_AUTHORITY_ADDRESS,
+            known_bytecode: (B256::ZERO, Bytecode::default()),
+            value: CallValue::Transfer(U256::ZERO),
+            input: CallInput::Bytes(
+                INativeCoinAuthority::transferCall {
+                    from: ADDRESS_A,
+                    to: ADDRESS_B,
+                    amount: mock_initial_supply,
+                }
+                .abi_encode()
+                .into(),
+            ),
+            gas_limit: TEST_GAS_LIMIT,
+            caller: ALLOWED_CALLER_ADDRESS,
+            is_static: false,
+            return_memory_offset: 0..0,
+            reservoir: 0,
+            charged_new_account_state_gas: false,
+        };
+
+        let result = call_native_coin_authority(&mut ctx, &inputs, hardfork_flags)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.result,
+            InstructionResult::Return,
+            "Zero8 drain-to-empty should succeed"
+        );
+        assert_eq!(
+            result.output,
+            Bytes::from(true.abi_encode()),
+            "transfer should return true"
+        );
     }
 
     #[test]
@@ -1430,6 +1516,7 @@ mod tests {
             is_static: false,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         let result = call_native_coin_authority(&mut ctx, &inputs, hardfork_flags)
@@ -1492,6 +1579,7 @@ mod tests {
                 is_static: false,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             // Run precompile
@@ -1596,6 +1684,7 @@ mod tests {
                 is_static: false,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             // Run precompile
@@ -1716,6 +1805,7 @@ mod tests {
                 is_static: false,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let precompile_res_zero =
@@ -1780,6 +1870,7 @@ mod tests {
                 is_static: false,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let precompile_res_nonzero =
@@ -1862,6 +1953,7 @@ mod tests {
                 is_static: false,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let precompile_res = call_native_coin_authority(&mut ctx, &inputs, hardfork_flags);
@@ -1963,6 +2055,7 @@ mod tests {
                     is_static: true,
                     return_memory_offset: 0..0,
                     reservoir: 0,
+                    charged_new_account_state_gas: false,
                 };
 
                 let result = call_native_coin_authority(&mut ctx, &inputs, hardfork_flags)
@@ -2006,6 +2099,7 @@ mod tests {
                     is_static: true,
                     return_memory_offset: 0..0,
                     reservoir: 0,
+                    charged_new_account_state_gas: false,
                 };
 
                 let result = call_native_coin_authority(&mut ctx, &inputs, hardfork_flags)
@@ -2062,6 +2156,7 @@ mod tests {
             is_static: false,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         // Mint to destructed account should revert
@@ -2118,6 +2213,7 @@ mod tests {
                 is_static: false,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let result = call_native_coin_authority(&mut ctx, &inputs, hardfork_flags)
@@ -2216,6 +2312,7 @@ mod tests {
             is_static: false,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         /// Pre-fund cold_target so it is non-empty (avoids Zero6 empty-account
@@ -2314,6 +2411,7 @@ mod tests {
                 is_static: false,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let result = call_native_coin_authority(&mut ctx, &inputs, hardfork_flags)
@@ -2389,6 +2487,7 @@ mod tests {
                 is_static: false,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
             assert_provider_db_error_is_fatal(
                 call_native_coin_authority(&mut ctx, &inputs, hardfork_flags),

@@ -122,7 +122,9 @@ fn decode_child_call(inputs: &CallInputs) -> Result<(CallInputs, u64), SubcallEr
     // revm 38 requires `known_bytecode` to be populated by the caller. The precompile
     // trait has no journal access, so `ArcEvm::init_subcall` overwrites this placeholder
     // with the target's bytecode (following EIP-7702 delegation) before handing the
-    // frame to revm. `reservoir` is forwarded from the parent frame (EIP-8037).
+    // frame to revm. `reservoir` is forwarded from the parent frame (EIP-8037);
+    // `charged_new_account_state_gas` is false because the child transfers zero value,
+    // so no new-account state gas was charged upfront for it.
     let child_inputs = CallInputs {
         scheme: CallScheme::Call,
         target_address: target,
@@ -136,6 +138,7 @@ fn decode_child_call(inputs: &CallInputs) -> Result<(CallInputs, u64), SubcallEr
         caller: sender,
         return_memory_offset: 0..0,
         reservoir: inputs.reservoir,
+        charged_new_account_state_gas: false,
     };
 
     Ok((child_inputs, overhead))
@@ -262,6 +265,7 @@ mod tests {
             caller: address!("c000000000000000000000000000000000000001"),
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         let init_result = precompile
@@ -297,6 +301,7 @@ mod tests {
             memory_offset: 0..0,
             was_precompile_called: false,
             precompile_call_logs: Default::default(),
+            charged_new_account_state_gas: false,
         })
     }
 
@@ -349,10 +354,10 @@ mod tests {
         use revm_interpreter::CreateOutcome;
 
         let precompile = CallFromPrecompile;
-        let create_result = FrameResult::Create(CreateOutcome {
-            result: InterpreterResult::new(InstructionResult::Return, Bytes::new(), Gas::new(0)),
-            address: None,
-        });
+        let create_result = FrameResult::Create(CreateOutcome::new(
+            InterpreterResult::new(InstructionResult::Return, Bytes::new(), Gas::new(0)),
+            None,
+        ));
 
         let result = precompile.complete_subcall(empty_continuation(), &create_result);
         assert!(
@@ -385,6 +390,7 @@ mod tests {
             caller: address!("c000000000000000000000000000000000000001"),
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         }
     }
 

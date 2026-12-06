@@ -16,6 +16,7 @@
 
 use alloy_primitives::{address, Address, Bytes};
 use alloy_sol_types::{sol, SolCall, SolValue};
+use arc_execution_config::hardforks::{ArcHardfork, ArcHardforkFlags};
 use arc_shared::precompile::abi_decode_raw_borrowed;
 use revm::precompile::{PrecompileError, PrecompileHalt, PrecompileOutput};
 use revm_interpreter::gas::KECCAK256WORD;
@@ -52,7 +53,8 @@ sol! {
         /// rely on them for authentication, but pair them with classical
         /// signatures.
         ///
-        /// Gas cost: 230,000 base + 6 per 32-byte word of message (same as KECCAK256)
+        /// Gas cost: 230,000 base + 6 per 32-byte word of message (same as KECCAK256).
+        /// From Zero9, a `vk` or `sig` of the wrong length reverts for 200 gas instead.
         function verifySlhDsaSha2128s(bytes calldata vk, bytes calldata message, bytes calldata sig) external returns (bool isValid);
     }
 }
@@ -89,10 +91,24 @@ fn msg_word_gas(msg_len: usize) -> u64 {
     (msg_len as u64).div_ceil(32) * GAS_PER_MSG_WORD
 }
 
+/// Checks that `vk` and `sig` have the lengths SLH-DSA-SHA2-128s expects. On a mismatch,
+/// returns the revert message.
+fn ensure_args_length_matches(vk: &[u8], sig: &[u8]) -> Result<(), &'static str> {
+    if vk.len() != VK_LEN {
+        Err("Invalid verifying key length")
+    } else if sig.len() != SIG_LEN {
+        Err("Invalid signature length")
+    } else {
+        Ok(())
+    }
+}
+
 /// Executes the PQ (SLH-DSA-SHA2-128s) precompile.
 ///
 /// Early-path failures (short input, wrong selector, ABI decode error) charge a 200-gas
 /// penalty and return OOG if the caller has insufficient gas — preventing free probing.
+/// From Zero9, a `vk` or `sig` of the wrong length is an early-path failure too. Both lengths
+/// come from the ABI head, so checking them before the base gas is O(1).
 ///
 /// The byte arguments are never copied out of the input. [`abi_decode_raw_borrowed`]
 /// returns slices that borrow from `data`, and the length checks, key and signature
@@ -107,6 +123,7 @@ pub fn run_pq_precompile(
     gas: u64,
     data: &[u8],
     reservoir: u64,
+    hardfork_flags: ArcHardforkFlags,
 ) -> Result<PrecompileOutput, PrecompileError> {
     let mut gas_counter = Gas::new(gas);
 
@@ -127,6 +144,13 @@ pub fn run_pq_precompile(
             Err(_) => return early_revert(&mut gas_counter, reservoir, "Execution reverted"),
         };
 
+    let zero9_active = hardfork_flags.is_active(ArcHardfork::Zero9);
+    if zero9_active {
+        if let Err(msg) = ensure_args_length_matches(vk, sig) {
+            return early_revert(&mut gas_counter, reservoir, msg);
+        }
+    }
+
     if !gas_counter.record_regular_cost(VERIFY_BASE_GAS) {
         return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir));
     }
@@ -135,19 +159,15 @@ pub fn run_pq_precompile(
         return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir));
     }
 
-    if vk.len() != VK_LEN {
-        return Ok(PrecompileOutput::revert(
-            gas_counter.used(),
-            revert_message_to_bytes("Invalid verifying key length"),
-            reservoir,
-        ));
-    }
-    if sig.len() != SIG_LEN {
-        return Ok(PrecompileOutput::revert(
-            gas_counter.used(),
-            revert_message_to_bytes("Invalid signature length"),
-            reservoir,
-        ));
+    // Pre-Zero9 order, kept so historical gas accounting does not change.
+    if !zero9_active {
+        if let Err(msg) = ensure_args_length_matches(vk, sig) {
+            return Ok(PrecompileOutput::revert(
+                gas_counter.used(),
+                revert_message_to_bytes(msg),
+                reservoir,
+            ));
+        }
     }
 
     let verifying_key = match SlhDsaVerifyingKey::<Sha2_128s>::try_from(vk) {
@@ -182,11 +202,12 @@ pub fn run_pq_precompile(
 #[cfg(test)]
 mod tests {
     use super::{
-        early_revert, revert_message_to_bytes, run_pq_precompile, EARLY_REVERT_GAS,
+        early_revert, msg_word_gas, revert_message_to_bytes, run_pq_precompile, EARLY_REVERT_GAS,
         GAS_PER_MSG_WORD, IPQ, SIG_LEN, VERIFY_BASE_GAS, VK_LEN,
     };
     use alloy_primitives::U256;
     use alloy_sol_types::{SolCall, SolValue};
+    use arc_execution_config::hardforks::{ArcHardfork, ArcHardforkFlags};
     use proptest::prelude::*;
     use revm::precompile::{PrecompileError, PrecompileHalt, PrecompileOutput};
     use revm_interpreter::Gas;
@@ -194,8 +215,9 @@ mod tests {
         signature::{Keypair, Signer, Verifier},
         Sha2_128s, Signature, SigningKey, VerifyingKey as SlhDsaVerifyingKey,
     };
-    use std::sync::atomic::Ordering;
     use std::sync::LazyLock;
+
+    arc_shared::install_counting_allocator!();
 
     fn make_keypair() -> SigningKey<Sha2_128s> {
         SigningKey::<Sha2_128s>::slh_keygen_internal(&[1u8; 16], &[2u8; 16], &[3u8; 16])
@@ -214,6 +236,19 @@ mod tests {
         bool::abi_decode(&output.bytes).expect("output should be ABI-encoded bool")
     }
 
+    fn pre_zero9() -> ArcHardforkFlags {
+        ArcHardforkFlags::default()
+    }
+
+    fn zero9() -> ArcHardforkFlags {
+        ArcHardforkFlags::with(&[ArcHardfork::Zero9])
+    }
+
+    /// Flags on both sides of Zero9, for tests whose outcome must not depend on it.
+    fn both_sides_of_zero9() -> [ArcHardforkFlags; 2] {
+        [pre_zero9(), zero9()]
+    }
+
     #[test]
     fn valid_signature_returns_true() {
         let sk = make_keypair();
@@ -222,9 +257,12 @@ mod tests {
         let sig = sk.sign(msg);
 
         let calldata = encode_call(&vk.to_bytes(), msg, &sig.to_bytes());
-        let output = run_pq_precompile(u64::MAX, &calldata, 0).expect("should not fail");
-        assert!(output.is_success());
-        assert!(decode_bool(&output));
+        for hardfork_flags in both_sides_of_zero9() {
+            let output =
+                run_pq_precompile(u64::MAX, &calldata, 0, hardfork_flags).expect("should not fail");
+            assert!(output.is_success());
+            assert!(decode_bool(&output));
+        }
     }
 
     #[test]
@@ -234,41 +272,54 @@ mod tests {
         let sig = sk.sign(b"other message");
 
         let calldata = encode_call(&vk.to_bytes(), b"wrong message", &sig.to_bytes());
-        let output = run_pq_precompile(u64::MAX, &calldata, 0).expect("should not fail");
-        assert!(output.is_success());
-        assert!(!decode_bool(&output));
+        for hardfork_flags in both_sides_of_zero9() {
+            let output =
+                run_pq_precompile(u64::MAX, &calldata, 0, hardfork_flags).expect("should not fail");
+            assert!(output.is_success());
+            assert!(!decode_bool(&output));
+        }
     }
 
     #[test]
     fn short_input_early_revert_charges_penalty() {
-        let output =
-            run_pq_precompile(u64::MAX, &[0x01, 0x02], 0).expect("should be Ok(revert), not Err");
-        assert!(output.is_revert());
-        assert_eq!(output.gas_used, EARLY_REVERT_GAS);
+        for hardfork_flags in both_sides_of_zero9() {
+            let output = run_pq_precompile(u64::MAX, &[0x01, 0x02], 0, hardfork_flags)
+                .expect("should be Ok(revert), not Err");
+            assert!(output.is_revert());
+            assert_eq!(output.gas_used, EARLY_REVERT_GAS);
+        }
     }
 
     #[test]
     fn oog_on_early_revert_when_gas_below_penalty() {
-        let output = run_pq_precompile(EARLY_REVERT_GAS - 1, &[0x01, 0x02], 0)
-            .expect("should be Ok(halt), not Err");
-        assert!(output.is_halt());
+        for hardfork_flags in both_sides_of_zero9() {
+            let output = run_pq_precompile(EARLY_REVERT_GAS - 1, &[0x01, 0x02], 0, hardfork_flags)
+                .expect("should be Ok(halt), not Err");
+            assert!(output.is_halt());
+        }
     }
 
     #[test]
     fn wrong_selector_early_revert_charges_penalty() {
         let calldata = [0x00u8, 0x00, 0x00, 0x00];
-        let output = run_pq_precompile(u64::MAX, &calldata, 0).expect("should be Ok(revert)");
-        assert!(output.is_revert());
-        assert_eq!(output.gas_used, EARLY_REVERT_GAS);
+        for hardfork_flags in both_sides_of_zero9() {
+            let output = run_pq_precompile(u64::MAX, &calldata, 0, hardfork_flags)
+                .expect("should be Ok(revert)");
+            assert!(output.is_revert());
+            assert_eq!(output.gas_used, EARLY_REVERT_GAS);
+        }
     }
 
     #[test]
     fn malformed_abi_payload_early_revert_charges_penalty() {
         let mut calldata = IPQ::verifySlhDsaSha2128sCall::SELECTOR.to_vec();
         calldata.extend_from_slice(&[0x00u8, 0x01]); // too short to ABI-decode
-        let output = run_pq_precompile(u64::MAX, &calldata, 0).expect("should be Ok(revert)");
-        assert!(output.is_revert());
-        assert_eq!(output.gas_used, EARLY_REVERT_GAS);
+        for hardfork_flags in both_sides_of_zero9() {
+            let output = run_pq_precompile(u64::MAX, &calldata, 0, hardfork_flags)
+                .expect("should be Ok(revert)");
+            assert!(output.is_revert());
+            assert_eq!(output.gas_used, EARLY_REVERT_GAS);
+        }
     }
 
     #[test]
@@ -276,36 +327,117 @@ mod tests {
         // Exactly the 4-byte selector — passes the length and selector gates but
         // ABI-decoding the empty body fails, charging the penalty.
         let calldata = IPQ::verifySlhDsaSha2128sCall::SELECTOR.to_vec();
-        let output = run_pq_precompile(u64::MAX, &calldata, 0).expect("should be Ok(revert)");
-        assert!(output.is_revert());
-        assert_eq!(output.gas_used, EARLY_REVERT_GAS);
+        for hardfork_flags in both_sides_of_zero9() {
+            let output = run_pq_precompile(u64::MAX, &calldata, 0, hardfork_flags)
+                .expect("should be Ok(revert)");
+            assert!(output.is_revert());
+            assert_eq!(output.gas_used, EARLY_REVERT_GAS);
+        }
     }
 
     #[test]
     fn oog_on_base_gas_returns_halt() {
         // Valid calldata structure but gas just below VERIFY_BASE_GAS — fails at base gas charge.
         let calldata = encode_call(&[0u8; VK_LEN], &[], &[0u8; SIG_LEN]);
-        let output = run_pq_precompile(VERIFY_BASE_GAS - 1, &calldata, 0)
-            .expect("should be Ok(halt), not Err");
-        assert!(output.is_halt());
+        for hardfork_flags in both_sides_of_zero9() {
+            let output = run_pq_precompile(VERIFY_BASE_GAS - 1, &calldata, 0, hardfork_flags)
+                .expect("should be Ok(halt), not Err");
+            assert!(output.is_halt());
+        }
     }
 
     #[test]
     fn vk_wrong_length_reverts_after_base_gas() {
         let calldata = encode_call(&[0u8; 16], &[], &[0u8; SIG_LEN]);
-        let output =
-            run_pq_precompile(u64::MAX, &calldata, 0).expect("should be Ok(revert), not Err");
+        let output = run_pq_precompile(u64::MAX, &calldata, 0, pre_zero9())
+            .expect("should be Ok(revert), not Err");
         assert!(output.is_revert());
-        assert!(output.gas_used >= VERIFY_BASE_GAS);
+        assert_eq!(output.gas_used, VERIFY_BASE_GAS);
+        assert_eq!(
+            output.bytes,
+            revert_message_to_bytes("Invalid verifying key length")
+        );
     }
 
     #[test]
     fn sig_wrong_length_reverts_after_base_gas() {
         let calldata = encode_call(&[0u8; VK_LEN], &[], &[0u8; 100]);
-        let output =
-            run_pq_precompile(u64::MAX, &calldata, 0).expect("should be Ok(revert), not Err");
+        let output = run_pq_precompile(u64::MAX, &calldata, 0, pre_zero9())
+            .expect("should be Ok(revert), not Err");
         assert!(output.is_revert());
-        assert!(output.gas_used >= VERIFY_BASE_GAS);
+        assert_eq!(output.gas_used, VERIFY_BASE_GAS);
+        assert_eq!(
+            output.bytes,
+            revert_message_to_bytes("Invalid signature length")
+        );
+    }
+
+    #[test]
+    fn vk_wrong_length_reverts_at_early_penalty_from_zero9() {
+        let calldata = encode_call(&[0u8; 16], &[], &[0u8; SIG_LEN]);
+        let output = run_pq_precompile(u64::MAX, &calldata, 0, zero9())
+            .expect("should be Ok(revert), not Err");
+        assert!(output.is_revert());
+        assert_eq!(output.gas_used, EARLY_REVERT_GAS);
+        assert_eq!(
+            output.bytes,
+            revert_message_to_bytes("Invalid verifying key length")
+        );
+    }
+
+    #[test]
+    fn sig_wrong_length_reverts_at_early_penalty_from_zero9() {
+        let calldata = encode_call(&[0u8; VK_LEN], &[], &[0u8; 100]);
+        let output = run_pq_precompile(u64::MAX, &calldata, 0, zero9())
+            .expect("should be Ok(revert), not Err");
+        assert!(output.is_revert());
+        assert_eq!(output.gas_used, EARLY_REVERT_GAS);
+        assert_eq!(
+            output.bytes,
+            revert_message_to_bytes("Invalid signature length")
+        );
+    }
+
+    /// From Zero9, a wrong length is reported before the message is priced, so the message size
+    /// no longer affects the gas a wrong-length call pays.
+    #[test]
+    fn wrong_length_with_large_message_skips_message_gas_from_zero9() {
+        let message = vec![0u8; 64 << 10];
+        let calldata = encode_call(&[0u8; 16], &message, &[0u8; SIG_LEN]);
+
+        let pre_fork = run_pq_precompile(u64::MAX, &calldata, 0, pre_zero9()).expect("Ok(revert)");
+        assert!(pre_fork.is_revert());
+        assert_eq!(
+            pre_fork.gas_used,
+            VERIFY_BASE_GAS.saturating_add(msg_word_gas(message.len()))
+        );
+
+        let post_fork = run_pq_precompile(u64::MAX, &calldata, 0, zero9()).expect("Ok(revert)");
+        assert!(post_fork.is_revert());
+        assert_eq!(post_fork.gas_used, EARLY_REVERT_GAS);
+    }
+
+    /// With gas for the penalty but not the base, a wrong length halts before Zero9 and
+    /// reverts from Zero9.
+    #[test]
+    fn wrong_length_below_base_gas_reverts_only_from_zero9() {
+        let calldata = encode_call(&[0u8; VK_LEN], &[], &[0u8; 100]);
+        let gas = VERIFY_BASE_GAS - 1;
+
+        let pre_fork = run_pq_precompile(gas, &calldata, 0, pre_zero9()).expect("Ok(halt)");
+        assert_eq!(pre_fork.halt_reason(), Some(&PrecompileHalt::OutOfGas));
+
+        let post_fork = run_pq_precompile(gas, &calldata, 0, zero9()).expect("Ok(revert)");
+        assert!(post_fork.is_revert());
+        assert_eq!(post_fork.gas_used, EARLY_REVERT_GAS);
+    }
+
+    #[test]
+    fn wrong_length_below_early_penalty_halts_from_zero9() {
+        let calldata = encode_call(&[0u8; VK_LEN], &[], &[0u8; 100]);
+        let output =
+            run_pq_precompile(EARLY_REVERT_GAS - 1, &calldata, 0, zero9()).expect("Ok(halt)");
+        assert_eq!(output.halt_reason(), Some(&PrecompileHalt::OutOfGas));
     }
 
     #[test]
@@ -316,11 +448,14 @@ mod tests {
         let sig = sk.sign(&msg);
 
         let calldata = encode_call(&vk.to_bytes(), &msg, &sig.to_bytes());
-        let output = run_pq_precompile(u64::MAX, &calldata, 0).expect("should not fail");
         // 2 words * GAS_PER_MSG_WORD
         #[allow(clippy::arithmetic_side_effects)]
         let expected = VERIFY_BASE_GAS + 2 * GAS_PER_MSG_WORD;
-        assert_eq!(output.gas_used, expected);
+        for hardfork_flags in both_sides_of_zero9() {
+            let output =
+                run_pq_precompile(u64::MAX, &calldata, 0, hardfork_flags).expect("should not fail");
+            assert_eq!(output.gas_used, expected);
+        }
     }
 
     // --- The byte arguments are never copied: allocation is bounded independent of input size ---
@@ -342,16 +477,19 @@ mod tests {
     #[test]
     fn zero_gas_aliased_input_halts_out_of_gas() {
         let calldata = aliased_calldata(1 << 20);
-        let output = run_pq_precompile(0, &calldata, 0).expect("Ok(halt)");
-        assert!(output.is_halt());
-        assert_eq!(output.halt_reason(), Some(&PrecompileHalt::OutOfGas));
+        for hardfork_flags in both_sides_of_zero9() {
+            let output = run_pq_precompile(0, &calldata, 0, hardfork_flags).expect("Ok(halt)");
+            assert!(output.is_halt());
+            assert_eq!(output.halt_reason(), Some(&PrecompileHalt::OutOfGas));
+        }
     }
 
     #[test]
     fn underfunded_aliased_input_below_base_gas_halts_out_of_gas() {
         let calldata = aliased_calldata(1 << 20);
         let output =
-            run_pq_precompile(VERIFY_BASE_GAS.saturating_sub(1), &calldata, 0).expect("Ok(halt)");
+            run_pq_precompile(VERIFY_BASE_GAS.saturating_sub(1), &calldata, 0, pre_zero9())
+                .expect("Ok(halt)");
         assert!(output.is_halt());
         assert_eq!(output.halt_reason(), Some(&PrecompileHalt::OutOfGas));
     }
@@ -359,36 +497,41 @@ mod tests {
     /// Number of calls made by the allocation tests. With a 1 MiB aliased body, copying the
     /// three byte arguments would cost 3 MiB per call, 192 MiB in total.
     const ALLOC_ITERATIONS: usize = 64;
-    /// Allocation ceiling for [`ALLOC_ITERATIONS`] calls. Other tests run concurrently, so the
-    /// bound is loose (16 MiB) but still an order of magnitude below the copying figure.
+    /// Allocation ceiling for [`ALLOC_ITERATIONS`] calls (16 MiB), an order of magnitude below the
+    /// copying figure.
     const MAX_ALLOCATED_BYTES: usize = 16 << 20;
 
     /// Bytes allocated by [`ALLOC_ITERATIONS`] calls of `calldata` at `gas`.
-    fn bytes_allocated_by_calls(gas: u64, calldata: &[u8]) -> usize {
-        let before = alloc_counter::ALLOCATED_BYTES.load(Ordering::Relaxed);
-        for _ in 0..ALLOC_ITERATIONS {
-            run_pq_precompile(gas, calldata, 0).expect("pq precompile never returns Err");
-        }
-        alloc_counter::ALLOCATED_BYTES
-            .load(Ordering::Relaxed)
-            .saturating_sub(before)
+    fn bytes_allocated_by_calls(
+        gas: u64,
+        calldata: &[u8],
+        hardfork_flags: ArcHardforkFlags,
+    ) -> usize {
+        arc_shared::alloc_counter::bytes_allocated_by(|| {
+            for _ in 0..ALLOC_ITERATIONS {
+                run_pq_precompile(gas, calldata, 0, hardfork_flags)
+                    .expect("pq precompile never returns Err");
+            }
+        })
     }
 
-    /// An underfunded call must not copy the byte arguments: it halts at the base-gas charge
+    /// An underfunded call must not copy the byte arguments: it halts at the first gas charge
     /// having done nothing but the O(1) tokenize.
     #[test]
     fn underfunded_aliased_input_is_not_copied() {
         let calldata = aliased_calldata(1 << 20);
-        assert!(run_pq_precompile(0, &calldata, 0)
-            .expect("Ok(halt)")
-            .is_halt());
+        for hardfork_flags in both_sides_of_zero9() {
+            assert!(run_pq_precompile(0, &calldata, 0, hardfork_flags)
+                .expect("Ok(halt)")
+                .is_halt());
 
-        let allocated = bytes_allocated_by_calls(0, &calldata);
-        assert!(
-            allocated < MAX_ALLOCATED_BYTES,
-            "underfunded calls allocated {allocated} bytes; the byte arguments are being copied \
-             before gas is reserved"
-        );
+            let allocated = bytes_allocated_by_calls(0, &calldata, hardfork_flags);
+            assert!(
+                allocated < MAX_ALLOCATED_BYTES,
+                "underfunded calls allocated {allocated} bytes under {hardfork_flags:?}; the byte \
+                 arguments are being copied before gas is reserved"
+            );
+        }
     }
 
     /// A funded call must not copy the byte arguments either: the length checks, parsing,
@@ -398,56 +541,24 @@ mod tests {
     #[test]
     fn funded_aliased_input_is_not_copied() {
         let calldata = aliased_calldata(1 << 20);
-        assert!(run_pq_precompile(u64::MAX, &calldata, 0)
-            .expect("Ok(revert)")
-            .is_revert());
+        for hardfork_flags in both_sides_of_zero9() {
+            assert!(run_pq_precompile(u64::MAX, &calldata, 0, hardfork_flags)
+                .expect("Ok(revert)")
+                .is_revert());
 
-        let allocated = bytes_allocated_by_calls(u64::MAX, &calldata);
-        assert!(
-            allocated < MAX_ALLOCATED_BYTES,
-            "funded calls allocated {allocated} bytes; the byte arguments are being copied out \
-             of the input"
-        );
-    }
-
-    /// Global allocator that counts requested bytes. Only compiled into this crate's test
-    /// binary; every operation is delegated to `System` unchanged.
-    mod alloc_counter {
-        use std::alloc::{GlobalAlloc, Layout, System};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        pub(super) static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-        struct CountingAllocator;
-
-        // SAFETY: every call is forwarded to `System` with the caller's arguments unchanged;
-        // the counter is a relaxed atomic and never touches the allocation itself.
-        unsafe impl GlobalAlloc for CountingAllocator {
-            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-                ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-                // SAFETY: same contract as this function's caller.
-                unsafe { System.alloc(layout) }
-            }
-
-            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-                // SAFETY: same contract as this function's caller.
-                unsafe { System.dealloc(ptr, layout) }
-            }
-
-            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-                ALLOCATED_BYTES.fetch_add(new_size, Ordering::Relaxed);
-                // SAFETY: same contract as this function's caller.
-                unsafe { System.realloc(ptr, layout, new_size) }
-            }
+            let allocated = bytes_allocated_by_calls(u64::MAX, &calldata, hardfork_flags);
+            assert!(
+                allocated < MAX_ALLOCATED_BYTES,
+                "funded calls allocated {allocated} bytes under {hardfork_flags:?}; the byte \
+                 arguments are being copied out of the input"
+            );
         }
-
-        #[global_allocator]
-        static GLOBAL: CountingAllocator = CountingAllocator;
     }
 
     /// The original ordering (decode, then charge), kept verbatim as the reference for the
     /// differential test. This is the consensus-safety proof for shipping the reordering
-    /// without a hardfork: for every `(gas, input, reservoir)` the two must be equal.
+    /// without a hardfork: for every `(gas, input, reservoir)` the two must be equal before
+    /// Zero9.
     #[allow(clippy::arithmetic_side_effects)]
     fn legacy_run_pq_precompile(
         gas: u64,
@@ -585,6 +696,20 @@ mod tests {
         ]
     }
 
+    /// The length revert message for a well-formed call, decoded with alloy's copying decoder
+    /// so the expectation does not share code with the precompile.
+    fn wrong_length_message(input: &[u8]) -> Option<&'static str> {
+        let body = input.strip_prefix(&IPQ::verifySlhDsaSha2128sCall::SELECTOR)?;
+        let args = IPQ::verifySlhDsaSha2128sCall::abi_decode_raw_validate(body).ok()?;
+        if args.vk.len() != VK_LEN {
+            Some("Invalid verifying key length")
+        } else if args.sig.len() != SIG_LEN {
+            Some("Invalid signature length")
+        } else {
+            None
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
 
@@ -596,11 +721,37 @@ mod tests {
             gas in arb_gas(),
             reservoir in any::<u64>(),
         ) {
-            let current = run_pq_precompile(gas, &input, reservoir)
+            let current = run_pq_precompile(gas, &input, reservoir, pre_zero9())
                 .expect("pq precompile never returns Err");
             let legacy = legacy_run_pq_precompile(gas, &input, reservoir)
                 .expect("pq precompile never returns Err");
             prop_assert_eq!(current, legacy);
+        }
+
+        /// Zero9 changes only well-formed calls with a wrong `vk` or `sig` length. Those revert
+        /// at the early penalty, or halt below it. Every other input gives the same output on
+        /// both sides of the fork.
+        #[test]
+        fn zero9_changes_only_wrong_length_calls(
+            input in arb_input(),
+            gas in arb_gas(),
+            reservoir in any::<u64>(),
+        ) {
+            let actual = run_pq_precompile(gas, &input, reservoir, zero9())
+                .expect("pq precompile never returns Err");
+            let expected = match wrong_length_message(&input) {
+                Some(_) if gas < EARLY_REVERT_GAS => {
+                    PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir)
+                }
+                Some(msg) => PrecompileOutput::revert(
+                    EARLY_REVERT_GAS,
+                    revert_message_to_bytes(msg),
+                    reservoir,
+                ),
+                None => run_pq_precompile(gas, &input, reservoir, pre_zero9())
+                    .expect("pq precompile never returns Err"),
+            };
+            prop_assert_eq!(actual, expected);
         }
     }
 }

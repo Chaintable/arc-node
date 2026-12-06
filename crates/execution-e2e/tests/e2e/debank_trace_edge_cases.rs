@@ -17,6 +17,7 @@
 //! Launched-node coverage for rare `trace_debankBlock` trace and rollback shapes.
 
 use alloy_consensus::constants::KECCAK_EMPTY;
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{address, keccak256, Bytes, B256, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use alloy_sol_types::{sol, SolCall, SolError, SolEvent};

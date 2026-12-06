@@ -24,12 +24,12 @@ use alloy_primitives::{address, hex, Address, Bytes, B256, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
-use arc_execution_config::chain_ids::LOCALDEV_CHAIN_ID;
 use arc_execution_e2e::{ArcSetup, ArcTestNode, TxKind};
 use arc_precompiles::helpers::NATIVE_FIAT_TOKEN_ADDRESS;
+use arc_shared::chain_ids::LOCALDEV_CHAIN_ID;
 use eyre::Result;
 use reth_execution_cache::{CachedStatus, ExecutionCache};
-use reth_provider::{BlockHashReader, StateProvider, StateProviderFactory};
+use reth_provider::{StateProvider, StateProviderFactory};
 use std::convert::Infallible;
 
 /// Slot the delegate code writes.
@@ -84,11 +84,7 @@ async fn recreated_account_storage_replaces_prewarmed_cache_entry() -> Result<()
     node.produce_block().await?;
     assert!(node.get_receipt(deploy_tx).await?.status());
     assert!(node.get_receipt(fund_tx).await?.status());
-    assert_eq!(
-        node.get_receipt(deploy_tx).await?.contract_address(),
-        Some(delegate),
-        "delegate was not deployed at the expected address"
-    );
+    assert!(!node.get_code(delegate, None).await?.is_empty());
 
     let drain_calldata =
         signed_drain_calldata(&node, &eoa, DRAIN_DESTINATION, U256::from(1_000_000u64)).await?;
@@ -163,10 +159,7 @@ async fn recreated_account_storage_replaces_prewarmed_cache_entry() -> Result<()
     );
 
     let cache = ExecutionCache::new(1_000_000);
-    let parent_hash = provider
-        .block_hash(block_n - 1)?
-        .ok_or_else(|| eyre::eyre!("block {} is not known", block_n - 1))?;
-    let parent = provider.state_by_block_hash(parent_hash)?;
+    let parent = provider.state_by_block_hash(node.sealed_header(block_n - 1)?.hash())?;
     // Prewarm runs the delegation against the parent state and fills the cache on miss.
     let prewarmed =
         cache.get_or_try_insert_storage_with(eoa.address(), B256::from(SLOT), || {

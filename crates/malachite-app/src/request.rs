@@ -71,7 +71,10 @@ pub struct Status {
     pub height_start_time: SystemTime,
     pub prev_payload_hash: Option<BlockHash>,
     pub db_latest_height: Height,
+    /// First certificate physically stored, which may sit below `history_min_height`.
     pub db_earliest_height: Height,
+    /// Lowest height this node serves to peers; see `handlers::get_history_min_height`.
+    pub history_min_height: Height,
     pub undecided_blocks_count: usize,
     pub pending_proposal_parts: Vec<(Height, usize)>,
     pub validator_set: ValidatorSet,
@@ -256,15 +259,11 @@ pub fn consensus_loop_is_live(age: Duration) -> bool {
 }
 
 /// Map the consensus `go()` heartbeat to the `/health` result.
-///
-/// `None` means `ConsensusReady` has not completed. Startup work runs inline on
-/// the `go()` loop and may exceed [`CONSENSUS_LOOP_LIVENESS`], so it reports OK.
-pub fn health_from_heartbeat(
-    heartbeat_rx: &watch::Receiver<Option<tokio::time::Instant>>,
-) -> Health {
-    match *heartbeat_rx.borrow() {
-        Some(heartbeat) if !consensus_loop_is_live(heartbeat.elapsed()) => Health::EventLoopStalled,
-        _ => Health::Ok,
+pub fn health_from_heartbeat(heartbeat_rx: &watch::Receiver<tokio::time::Instant>) -> Health {
+    if consensus_loop_is_live(heartbeat_rx.borrow().elapsed()) {
+        Health::Ok
+    } else {
+        Health::EventLoopStalled
     }
 }
 
@@ -556,7 +555,10 @@ impl AppRequest {
         Ok(status)
     }
 
-    /// Get the current sync state. Lightweight — reads an in-memory field, no DB queries.
+    /// Get the current sync state. Lightweight — no DB queries.
+    ///
+    /// Recomputed from the last decided block timestamp at read time so `/ready`
+    /// cannot stay `InSync` after the node stalls without a new decision.
     pub async fn get_sync_state(
         tx_app_req: &mpsc::Sender<AppRequest>,
     ) -> Result<SyncState, AppRequestError> {
@@ -801,7 +803,7 @@ mod tests {
 
     #[test]
     fn health_from_heartbeat_ok_when_fresh() {
-        let (_tx, rx) = watch::channel(Some(tokio::time::Instant::now()));
+        let (_tx, rx) = watch::channel(tokio::time::Instant::now());
         assert_eq!(health_from_heartbeat(&rx), Health::Ok);
     }
 
@@ -810,13 +812,7 @@ mod tests {
         let stale = tokio::time::Instant::now()
             .checked_sub(CONSENSUS_LOOP_LIVENESS + Duration::from_millis(1))
             .expect("monotonic clock has more than 60s of history");
-        let (_tx, rx) = watch::channel(Some(stale));
+        let (_tx, rx) = watch::channel(stale);
         assert_eq!(health_from_heartbeat(&rx), Health::EventLoopStalled);
-    }
-
-    #[test]
-    fn health_from_heartbeat_ok_before_startup_completes() {
-        let (_tx, rx) = watch::channel(None);
-        assert_eq!(health_from_heartbeat(&rx), Health::Ok);
     }
 }

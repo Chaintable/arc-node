@@ -44,11 +44,12 @@ const ARC_REMOTE_SIGNING_TIMEOUT: &str = "ARC_REMOTE_SIGNING_TIMEOUT";
 /// Default cache size for the database (1 GiB).
 const DEFAULT_DB_CACHE_SIZE: ByteSize = ByteSize::gib(1);
 
-/// Default sync catch up threshold (1.5 seconds).
+/// Default sync catch up threshold (2 seconds).
 ///
 /// Block timestamps are truncated to seconds, adding up to 1s variance to elapsed time.
 /// Combined with ~500ms consensus+wait, elapsed ranges are in [500ms ..1.5s) even when perfectly in sync.
-const DEFAULT_SYNC_CATCH_UP_THRESHOLD: Duration = Duration::from_millis(1500);
+/// Allow another 500ms of headroom for transient delays before classifying the node as catching up.
+const DEFAULT_SYNC_CATCH_UP_THRESHOLD: Duration = Duration::from_millis(2000);
 
 /// Environment-based configuration read once at startup.
 pub struct EnvConfig {
@@ -500,7 +501,7 @@ mod tests {
             std::env::set_var(ARC_SYNC_BATCH_SIZE, "25");
             std::env::set_var(ARC_SYNC_INBOUND_RATE_LIMIT_WINDOW, "30s");
             std::env::set_var(ARC_SYNC_MAX_INBOUND_REQUESTS_PER_WINDOW, "500");
-            std::env::set_var(ARC_SYNC_MAX_CONCURRENT_INBOUND_REQUESTS, "4");
+            std::env::set_var(ARC_SYNC_MAX_CONCURRENT_INBOUND_REQUESTS, "8");
             std::env::set_var(ARC_SYNC_MAX_PENDING_INBOUND_REQUESTS, "256");
             std::env::set_var(ARC_CONSENSUS_QUEUE_CAPACITY, "32");
             std::env::set_var(ARC_CONSENSUS_QUEUE_PER_HEIGHT_CAPACITY, "750");
@@ -522,7 +523,7 @@ mod tests {
             Some(Duration::from_secs(30))
         );
         assert_eq!(cfg.value_sync_max_inbound_requests_per_window, Some(500));
-        assert_eq!(cfg.value_sync_max_concurrent_inbound_requests, Some(4));
+        assert_eq!(cfg.value_sync_max_concurrent_inbound_requests, Some(8));
         assert_eq!(cfg.value_sync_max_pending_inbound_requests, Some(256));
         assert_eq!(cfg.queue_capacity, Some(32));
         assert_eq!(cfg.queue_per_height_capacity, Some(750));
@@ -605,10 +606,10 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_env_zero_status_update_interval_is_allowed() {
+    fn test_env_zero_status_update_interval_allowed() {
         let _guard = EnvGuard::new();
 
-        // `0` means update on every block and must be preserved.
+        // `0` is a valid status update interval and must be preserved.
         unsafe { std::env::set_var(ARC_SYNC_STATUS_UPDATE_INTERVAL, "0s") };
         let cfg = EnvConfig::from_env().unwrap();
         assert_eq!(cfg.status_update_interval, Some(Duration::ZERO));

@@ -16,16 +16,15 @@
 
 use std::collections::BTreeMap;
 use std::mem::size_of;
-use std::ops::RangeBounds;
+use std::ops::{Range, RangeBounds};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::invalid_payloads::InvalidPayload;
 
-use alloy_rpc_types_engine::ExecutionPayloadV3;
 use bytesize::ByteSize;
-use redb::{ReadableTable, ReadableTableMetadata, WriteTransaction};
+use redb::{ReadableTable, ReadableTableMetadata, TableHandle, WriteTransaction};
 use thiserror::Error;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
@@ -40,17 +39,19 @@ use malachitebft_core_types::Height as _;
 use malachitebft_proto::Error as ProtoError;
 
 use crate::decoder::{
-    decode_block, decode_certificate, decode_execution_payload, decode_invalid_payloads,
+    decode_block, decode_certificate, decode_decided_payload, decode_invalid_payloads,
     decode_misbehavior_evidence, decode_proposal_monitor_data, decode_proposal_parts, DecodeError,
 };
 use crate::encoder::{
-    encode_block, encode_certificate, encode_execution_payload, encode_invalid_payloads,
+    encode_block, encode_certificate, encode_decided_payload, encode_invalid_payloads,
     encode_misbehavior_evidence, encode_proposal_monitor_data, encode_proposal_parts,
 };
 use crate::invalid_payloads::StoredInvalidPayloads;
 use crate::keys::{HeightKey, PendingPartsKey, PendingPartsRowKey, UndecidedBlockKey};
 use crate::metrics::DbMetrics;
-use arc_consensus_types::block::{ConsensusBlock, DecidedBlock};
+use crate::migrations::FormatConflict;
+use arc_consensus_types::block::{BlockHashMismatch, ConsensusBlock, DecidedBlock};
+use arc_consensus_types::payload::ArcPayload;
 use arc_consensus_types::proposal_monitor::ProposalMonitor;
 
 /// Store error.
@@ -80,11 +81,44 @@ pub enum StoreError {
     #[error("Failed to decode: {0}")]
     Decode(#[from] DecodeError),
 
+    #[error("Inconsistent decided block: {0}")]
+    BlockHashMismatch(#[from] BlockHashMismatch),
+
     #[error("Failed to join on task: {0}")]
     TaskJoin(#[from] tokio::task::JoinError),
 
     #[error("Migration error: {0}")]
     Migration(String),
+
+    #[error(
+        "Migration error: {migrator}: record at {location} is {conflict}; \
+         the database cannot be upgraded automatically and needs manual recovery"
+    )]
+    UnclassifiableRecord {
+        migrator: String,
+        location: String,
+        #[source]
+        conflict: FormatConflict,
+    },
+
+    #[error("Refusing to overwrite the decided block at height {height}: {detail}")]
+    ConflictingDecidedBlock { height: Height, detail: String },
+
+    #[error("Failed to migrate {table} row at height {height}: {source}")]
+    MigrateRow {
+        table: String,
+        height: Height,
+        #[source]
+        source: Box<StoreError>,
+    },
+
+    #[error("Failed to migrate {table} row {key}: {source}")]
+    MigrateRowKey {
+        table: String,
+        key: String,
+        #[source]
+        source: Box<StoreError>,
+    },
 
     #[error("{0}")]
     Other(Box<dyn std::error::Error + Send + Sync>),
@@ -99,13 +133,54 @@ impl StoreError {
     }
 }
 
+/// Decide whether a decided block already stored at `height` is the same
+/// decision being stored again, in which case the write is a no-op.
+///
+/// Payloads are compared decoded rather than as rows: a row written by an
+/// earlier release leads with an older version byte, so equal blocks can have
+/// unequal bytes. The round is not compared: the same value can be committed in
+/// more than one round, and the stored certificate is kept.
+fn check_decided_block_matches(
+    height: Height,
+    stored_payload: &ArcPayload,
+    new_payload: &ArcPayload,
+    stored_certificate: Option<&CommitCertificate<ArcContext>>,
+    new_certificate: &CommitCertificate<ArcContext>,
+) -> Result<(), StoreError> {
+    let conflict = |detail: String| StoreError::ConflictingDecidedBlock { height, detail };
+
+    if stored_payload != new_payload {
+        return Err(conflict(
+            "a different execution payload is already stored for this height".to_string(),
+        ));
+    }
+
+    let Some(stored) = stored_certificate else {
+        return Err(conflict(
+            "a payload is stored for this height but its certificate is missing".to_string(),
+        ));
+    };
+
+    if stored.value_id != new_certificate.value_id {
+        return Err(conflict(format!(
+            "the stored certificate commits to value {}, not {}",
+            stored.value_id, new_certificate.value_id
+        )));
+    }
+
+    Ok(())
+}
+
 /// Why one or more heights in a range read from the RPC APIs could not be served.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RangeFailureReason {
     /// The height is above the latest decided height.
     AboveCurrentHead,
-    /// The height is below the earliest retained certificate.
+    /// The height is below the earliest certificate still on disk.
     Pruned,
+    /// The height is below the floor this node serves: inside a gap left by pipeline
+    /// sync, or history below the floor that the node no longer advertises.
+    BelowHistoryFloor,
     /// The height is within the available window but was never recorded.
     NotRecorded,
     /// The record is missing or undecodable within the available window.
@@ -172,17 +247,59 @@ impl<T> HeightRangePage<T> {
 /// still served, alone, and the cursor always advances.
 pub const MAX_RANGE_QUERY_BYTES: usize = 4 * 1024 * 1024;
 
+fn inclusive_range_end(from: Height, count: u64) -> Result<u64, StoreError> {
+    count
+        .checked_sub(1)
+        .and_then(|offset| from.as_u64().checked_add(offset))
+        .ok_or_else(|| {
+            StoreError::other(format!("invalid height range: from={from}, count={count}"))
+        })
+}
+
+/// Certificate-table bounds for the retained height window in `tx`.
+fn certificate_height_window(
+    tx: &redb::ReadTransaction,
+) -> Result<Option<(Height, Height)>, StoreError> {
+    // Opening CERTIFICATES_TABLE to know the height window because other tables are sparse.
+    let certs = tx.open_table(CERTIFICATES_TABLE)?;
+    match (certs.first()?, certs.last()?) {
+        (Some((first, _)), Some((last, _))) => Ok(Some((first.value(), last.value()))),
+        _ => Ok(None),
+    }
+}
+
+/// Why `height` falls outside the window `[earliest, head]`, or `None` when it falls inside.
+///
+/// `earliest` is the floor this node serves, which can sit above `stored_first`, the first row
+/// on disk: pipeline sync leaves a permanent gap above the old history. Below `stored_first` the
+/// record is gone; between the two it may still exist but is no longer part of the served history.
 fn height_outside_window_reason(
     height: Height,
+    stored_first: Height,
     earliest: Height,
     head: Height,
 ) -> Option<RangeFailureReason> {
-    if height < earliest {
+    if height < stored_first {
         Some(RangeFailureReason::Pruned)
+    } else if height < earliest {
+        Some(RangeFailureReason::BelowHistoryFloor)
     } else if height > head {
         Some(RangeFailureReason::AboveCurrentHead)
     } else {
         None
+    }
+}
+
+fn finish_range_query<T>(
+    items: Vec<T>,
+    failures: Vec<(Height, RangeFailureReason)>,
+) -> RangeQueryResult<T> {
+    match failures.first() {
+        None => RangeQueryResult::Complete(items),
+        Some(&(_, reason)) => RangeQueryResult::Unavailable {
+            reason,
+            failed_heights: failures.into_iter().map(|(height, _)| height).collect(),
+        },
     }
 }
 
@@ -198,37 +315,51 @@ pub struct RollbackReport {
     pub pending_proposal_parts: usize,
 }
 
-/// Default number of heights deleted per write transaction during rollback.
+/// Number of heights deleted per write transaction during rollback.
 pub const ROLLBACK_BATCH_SIZE: u64 = 1000;
 
 /// Roll back all consensus tables to `target_height`, removing entries above it.
 ///
-/// When `dry_run` is true, entries are counted but the transaction is aborted
-/// so the database remains unchanged.
+/// The walk starts at the highest height stored in any rolled-back table, not
+/// only the certificate tip, so rows written ahead of the latest certificate
+/// are removed too. Tables that were never created stay absent.
 ///
-/// Deletions are batched in chunks of `batch_size` heights. Each batch is a
-/// single write transaction across all 7 tables, so a crash mid-rollback leaves
-/// the database consistent at some intermediate height.
+/// When `dry_run` is true, entries are counted but each batch transaction is
+/// aborted so the database remains unchanged.
+///
+/// Deletions are batched in chunks of [`ROLLBACK_BATCH_SIZE`] heights. Each
+/// batch is a single write transaction across the rolled-back tables, so a
+/// crash mid-rollback leaves the database consistent at some intermediate
+/// height.
 ///
 /// Operates directly on a `redb::Database` so CLI commands can call it without
 /// constructing a full `Store`.
 pub fn rollback_to_height(
     db: &redb::Database,
     target_height: Height,
+    dry_run: bool,
+) -> Result<RollbackReport, StoreError> {
+    rollback_to_height_inner(db, target_height, ROLLBACK_BATCH_SIZE, dry_run, || true)
+}
+
+fn rollback_to_height_inner(
+    db: &redb::Database,
+    target_height: Height,
     batch_size: u64,
     dry_run: bool,
+    mut continue_after_batch: impl FnMut() -> bool,
 ) -> Result<RollbackReport, StoreError> {
     assert!(batch_size > 0, "batch_size must be > 0");
 
     let mut report = RollbackReport::default();
 
-    let current_height = {
-        let tx = db.begin_read()?;
-        let table = tx.open_table(CERTIFICATES_TABLE)?;
-        match table.last()? {
-            Some((k, _)) => k.value(),
-            None => return Ok(report),
-        }
+    // `target + 1` overflows at the top of the height space, so nothing can lie above it.
+    let Some(stop) = target_height.as_u64().checked_add(1).map(Height::new) else {
+        return Ok(report);
+    };
+
+    let Some(current_height) = highest_stored_height(db)? else {
+        return Ok(report);
     };
 
     if current_height <= target_height {
@@ -236,72 +367,64 @@ pub fn rollback_to_height(
     }
 
     // Work from the tip downward so a crash leaves a contiguous prefix, not a gap.
-
-    // Redb retain_in expects a range exclusive of the upper bound, so we increment
-    let stop = target_height.increment();
     let mut range_high = current_height.increment();
-    loop {
-        if range_high == stop {
-            break;
-        }
+    while range_high != stop {
         let range_low = range_high.saturating_sub(batch_size).max(stop);
-
-        // Round::Nil serializes to -1 and BlockHash::ZERO is all zeros, so these
-        // are the minimum (round, hash) values — the composite range captures all
-        // entries within the height range regardless of round or block hash.
-        let composite_start = (range_low, Round::Nil, BlockHash::ZERO);
-        let composite_end = (range_high, Round::Nil, BlockHash::ZERO);
+        let height_range = range_low..range_high;
+        let composite_range = composite_height_range(height_range.clone());
 
         info!(
             batch_start = %range_low,
             batch_end = %range_high,
+            dry_run,
             "Rolling back height batch"
         );
 
         let tx = db.begin_write()?;
-        {
-            let mut t = tx.open_table(CERTIFICATES_TABLE)?;
-            t.retain_in(range_low..range_high, |_, _| {
-                report.certificates = report.certificates.saturating_add(1);
-                dry_run
-            })?;
+        let existing: Vec<String> = tx
+            .list_tables()?
+            .map(|handle| handle.name().to_string())
+            .collect();
 
-            let mut t = tx.open_table(DECIDED_BLOCKS_TABLE)?;
-            t.retain_in(range_low..range_high, |_, _| {
-                report.decided_blocks = report.decided_blocks.saturating_add(1);
-                dry_run
-            })?;
+        // Counter order matches `HEIGHT_KEYED_TABLES` and `COMPOSITE_KEYED_TABLES`.
+        retain_above_each(
+            &tx,
+            &existing,
+            &HEIGHT_KEYED_TABLES,
+            [
+                &mut report.certificates,
+                &mut report.decided_blocks,
+                &mut report.invalid_payloads,
+                &mut report.misbehavior_evidence,
+                &mut report.proposal_monitor_data,
+            ],
+            height_range.clone(),
+            dry_run,
+        )?;
+        retain_above_each(
+            &tx,
+            &existing,
+            &COMPOSITE_KEYED_TABLES,
+            [
+                &mut report.undecided_blocks,
+                &mut report.pending_proposal_parts,
+            ],
+            composite_range,
+            dry_run,
+        )?;
 
-            let mut t = tx.open_table(INVALID_PAYLOADS_TABLE)?;
-            t.retain_in(range_low..range_high, |_, _| {
-                report.invalid_payloads = report.invalid_payloads.saturating_add(1);
-                dry_run
-            })?;
-
-            let mut t = tx.open_table(MISBEHAVIOR_EVIDENCE_TABLE)?;
-            t.retain_in(range_low..range_high, |_, _| {
-                report.misbehavior_evidence = report.misbehavior_evidence.saturating_add(1);
-                dry_run
-            })?;
-
-            let mut t = tx.open_table(PROPOSAL_MONITOR_DATA_TABLE)?;
-            t.retain_in(range_low..range_high, |_, _| {
-                report.proposal_monitor_data = report.proposal_monitor_data.saturating_add(1);
-                dry_run
-            })?;
-
-            let mut t = tx.open_table(UNDECIDED_BLOCKS_TABLE)?;
-            t.retain_in(composite_start..composite_end, |_, _| {
-                report.undecided_blocks = report.undecided_blocks.saturating_add(1);
-                dry_run
-            })?;
-
-            let mut t = tx.open_table(PENDING_PROPOSAL_PARTS_TABLE)?;
-            t.retain_in(composite_start..composite_end, |_, _| {
-                report.pending_proposal_parts = report.pending_proposal_parts.saturating_add(1);
-                dry_run
-            })?;
-        }
+        // Rows still above the target sit below this window. Once that span is
+        // empty, later windows would delete nothing.
+        let span_clear = !height_range_occupied(&tx, &existing, stop..range_low)?;
+        // The floor lands on `target + 1`, not `target`. Rows at or below the target
+        // were already withheld, and `target` would serve the row kept there.
+        // Certificates 1-3 with target 30 land on floor 31. The served window is
+        // `[floor, head]`, so a floor above the head serves nothing until catch-up.
+        let lowered_floor = if dry_run || !span_clear {
+            None
+        } else {
+            lower_history_min_height(&tx, target_height)?
+        };
 
         if dry_run {
             tx.abort()?;
@@ -311,17 +434,226 @@ pub fn rollback_to_height(
 
         info!(
             updated_head = range_low.as_u64().saturating_sub(1),
-            dry_run = dry_run,
-            "Batch committed"
+            dry_run, "Batch committed"
         );
+
+        if let Some(floor) = lowered_floor {
+            info!(
+                %floor,
+                dry_run,
+                "Lowered certificate history floor to just above the rollback target"
+            );
+        }
+
+        let keep_going = continue_after_batch();
+        if span_clear || !keep_going {
+            break;
+        }
         range_high = range_low;
     }
 
     Ok(report)
 }
 
+/// True when any rolled-back table that already exists still holds a row in
+/// `height_range`. Skips tables that were never created so the check does not
+/// create them.
+fn height_range_occupied(
+    tx: &WriteTransaction,
+    existing: &[String],
+    height_range: Range<Height>,
+) -> Result<bool, StoreError> {
+    if height_range.is_empty() {
+        return Ok(false);
+    }
+
+    let composite = composite_height_range(height_range.clone());
+
+    for definition in HEIGHT_KEYED_TABLES {
+        if table_range_occupied(tx, existing, definition, height_range.clone())? {
+            return Ok(true);
+        }
+    }
+    for definition in COMPOSITE_KEYED_TABLES {
+        if table_range_occupied(tx, existing, definition, composite.clone())? {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+/// Every composite key whose height lies in `heights`.
+///
+/// `Round::Nil` serializes to -1 and `BlockHash::ZERO` is all zeros, so the
+/// exclusive end at the next height captures every round and hash.
+fn composite_height_range(heights: Range<Height>) -> Range<(Height, Round, BlockHash)> {
+    (heights.start, Round::Nil, BlockHash::ZERO)..(heights.end, Round::Nil, BlockHash::ZERO)
+}
+
+/// True when `definition` already exists and holds a row in `range`.
+fn table_range_occupied<'a, K, V, KR>(
+    tx: &'a WriteTransaction,
+    existing: &[String],
+    definition: redb::TableDefinition<'static, K, V>,
+    range: impl RangeBounds<KR> + 'a,
+) -> Result<bool, StoreError>
+where
+    K: redb::Key + 'static,
+    V: redb::Value + 'static,
+    KR: std::borrow::Borrow<<K as redb::Value>::SelfType<'a>> + 'a,
+{
+    if !table_present(existing, definition) {
+        return Ok(false);
+    }
+    let table = tx.open_table(definition)?;
+    Ok(table.range(range)?.next().transpose()?.is_some())
+}
+
+fn table_present(existing: &[String], definition: impl TableHandle) -> bool {
+    existing.iter().any(|name| name == definition.name())
+}
+
+/// Delete every row in `range` from `definition` when that table already exists.
+///
+/// `open_table` on a write transaction creates a missing table, so the caller
+/// passes the names from `list_tables` and this skips a table that was never
+/// created. A dry run counts the row and keeps it.
+fn retain_above<'a, K, V, KR>(
+    tx: &'a redb::WriteTransaction,
+    existing: &[String],
+    definition: redb::TableDefinition<'static, K, V>,
+    range: impl RangeBounds<KR> + 'a,
+    dry_run: bool,
+    removed: &mut usize,
+) -> Result<(), StoreError>
+where
+    K: redb::Key + 'static,
+    V: redb::Value + 'static,
+    KR: std::borrow::Borrow<<K as redb::Value>::SelfType<'a>> + 'a,
+{
+    if !table_present(existing, definition) {
+        return Ok(());
+    }
+    let mut table = tx.open_table(definition)?;
+    table.retain_in(range, |_, _| {
+        *removed = removed.saturating_add(1);
+        dry_run
+    })?;
+    Ok(())
+}
+
+/// Apply [`retain_above`] to each table, recording the removed count in the
+/// parallel counter. Both arrays share length `N`, so a new table without a
+/// counter fails to compile.
+fn retain_above_each<'a, const N: usize, K, V, KR>(
+    tx: &'a redb::WriteTransaction,
+    existing: &[String],
+    tables: &[redb::TableDefinition<'static, K, V>; N],
+    counters: [&mut usize; N],
+    range: impl RangeBounds<KR> + Clone + 'a,
+    dry_run: bool,
+) -> Result<(), StoreError>
+where
+    K: redb::Key + 'static,
+    V: redb::Value + 'static,
+    KR: std::borrow::Borrow<<K as redb::Value>::SelfType<'a>> + 'a,
+{
+    for (definition, removed) in tables.iter().copied().zip(counters) {
+        retain_above(tx, existing, definition, range.clone(), dry_run, removed)?;
+    }
+    Ok(())
+}
+
+/// A table that was never created holds no rows.
+fn open_read_table<K, V>(
+    tx: &redb::ReadTransaction,
+    definition: redb::TableDefinition<K, V>,
+) -> Result<Option<redb::ReadOnlyTable<K, V>>, StoreError>
+where
+    K: redb::Key + 'static,
+    V: redb::Value + 'static,
+{
+    match tx.open_table(definition) {
+        Ok(table) => Ok(Some(table)),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn raise_highest(highest: &mut Option<Height>, candidate: Height) {
+    if highest.is_none_or(|current| candidate > current) {
+        *highest = Some(candidate);
+    }
+}
+
+fn note_table_tip<K, V>(
+    tx: &redb::ReadTransaction,
+    definition: redb::TableDefinition<K, V>,
+    highest: &mut Option<Height>,
+    height_of: impl for<'a> FnOnce(<K as redb::Value>::SelfType<'a>) -> Height,
+) -> Result<(), StoreError>
+where
+    K: redb::Key + 'static,
+    V: redb::Value + 'static,
+{
+    let Some(table) = open_read_table(tx, definition)? else {
+        return Ok(());
+    };
+    if let Some((key, _)) = table.last()? {
+        raise_highest(highest, height_of(key.value()));
+    }
+    Ok(())
+}
+
+/// Highest height present in any table [`rollback_to_height`] deletes from.
+pub fn highest_stored_height(db: &redb::Database) -> Result<Option<Height>, StoreError> {
+    let tx = db.begin_read()?;
+    let mut highest = None;
+
+    for definition in HEIGHT_KEYED_TABLES {
+        note_table_tip(&tx, definition, &mut highest, |height| height)?;
+    }
+    for definition in COMPOSITE_KEYED_TABLES {
+        note_table_tip(&tx, definition, &mut highest, |(height, _, _)| height)?;
+    }
+
+    Ok(highest)
+}
+
+/// Lower the recorded history floor to `target_height + 1` when it sits above, and report the
+/// new floor. The caller owns the commit, so the floor moves in the same write as the rows it
+/// described. Rollback is the only caller, because the floor never falls on its own.
+///
+/// The floor stops at `target_height + 1`, not at the surviving tip, so the rows below stay
+/// withheld. Consensus refills from `tip + 1`, which is no higher, so the floor cannot
+/// over-advertise.
+fn lower_history_min_height(
+    tx: &redb::WriteTransaction,
+    target_height: Height,
+) -> Result<Option<Height>, StoreError> {
+    let floor = target_height.increment();
+
+    let mut metadata = tx.open_table(HISTORY_METADATA_TABLE)?;
+    let current = metadata
+        .get(MIN_HISTORY_HEIGHT_KEY)?
+        .map(|height| height.value());
+
+    if current.is_none_or(|current| current <= floor) {
+        return Ok(None);
+    }
+
+    metadata.insert(MIN_HISTORY_HEIGHT_KEY, floor)?;
+
+    Ok(Some(floor))
+}
+
 pub const CERTIFICATES_TABLE: redb::TableDefinition<HeightKey, Vec<u8>> =
     redb::TableDefinition::new("certificates");
+
+const HISTORY_METADATA_TABLE: redb::TableDefinition<&str, HeightKey> =
+    redb::TableDefinition::new("history_metadata");
+const MIN_HISTORY_HEIGHT_KEY: &str = "min_history_height";
 
 pub const DECIDED_BLOCKS_TABLE: redb::TableDefinition<HeightKey, Vec<u8>> =
     redb::TableDefinition::new("decided_blocks");
@@ -340,6 +672,27 @@ pub const INVALID_PAYLOADS_TABLE: redb::TableDefinition<HeightKey, Vec<u8>> =
 
 pub const PROPOSAL_MONITOR_DATA_TABLE: redb::TableDefinition<HeightKey, Vec<u8>> =
     redb::TableDefinition::new("proposal_monitor_data");
+
+/// Height-keyed tables [`rollback_to_height`] deletes from.
+/// [`RollbackReport`] counters follow this order.
+const HEIGHT_KEYED_TABLES: [redb::TableDefinition<HeightKey, Vec<u8>>; 5] = [
+    CERTIFICATES_TABLE,
+    DECIDED_BLOCKS_TABLE,
+    INVALID_PAYLOADS_TABLE,
+    MISBEHAVIOR_EVIDENCE_TABLE,
+    PROPOSAL_MONITOR_DATA_TABLE,
+];
+
+/// Composite-keyed tables [`rollback_to_height`] deletes from.
+/// [`RollbackReport`] counters follow this order.
+const COMPOSITE_KEYED_TABLES: [redb::TableDefinition<UndecidedBlockKey, Vec<u8>>; 2] =
+    [UNDECIDED_BLOCKS_TABLE, PENDING_PROPOSAL_PARTS_TABLE];
+
+/// Telemetry sender bookkeeping (ADR-0008). Separate from schema-migration `_metadata`.
+pub const TELEMETRY_METADATA_TABLE: redb::TableDefinition<&str, u64> =
+    redb::TableDefinition::new("telemetry_metadata");
+
+const TELEMETRY_CURSOR_KEY: &str = "cursor";
 
 #[tracing::instrument(name = "db.monitor", skip_all)]
 async fn monitor_db_size(path: PathBuf, metrics: DbMetrics, interval: Duration) {
@@ -383,7 +736,9 @@ impl Db {
         cache_size: ByteSize,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref().to_owned();
-        let db_exists = path.exists();
+        // A 0-byte file (e.g. pre-created before a crash) is not an existing database;
+        // treating it as one causes needs_migration to mark it as legacy v0 and fail.
+        let db_exists = path.metadata().map(|m| m.len() > 0).unwrap_or(false);
 
         #[allow(clippy::cast_possible_truncation)] // 32-bit targets won't have multi-GB caches
         let cache_size_bytes = cache_size.as_u64() as usize;
@@ -408,9 +763,22 @@ impl Db {
         // Perform schema migration if needed
         let coordinator = crate::migrations::MigrationCoordinator::new(db);
 
-        if db_upgrade == DbUpgrade::Skip {
-            info!("Skipping database schema upgrade as requested");
-        } else if coordinator.needs_migration(db_exists)? {
+        // Evaluated even when the upgrade is skipped: this touches only the metadata
+        // table, and it is what records the version for a new database and refuses
+        // one written by a newer binary. Skipping it would let this process open a
+        // database holding records it cannot decode — the case the schema version
+        // exists to catch.
+        let needs_migration = coordinator.needs_migration(db_exists)?;
+
+        if !needs_migration {
+            debug!("Database schema is current");
+        } else if db_upgrade == DbUpgrade::Skip {
+            // Steps that read no records still advance the version, so it matches the
+            // format this binary writes and an older binary refuses the database.
+            if !coordinator.advance_noop_steps()? {
+                warn!("Database schema is outdated but the upgrade was skipped as requested");
+            }
+        } else {
             info!("Database schema migration required");
             let stats = coordinator.migrate()?;
 
@@ -419,6 +787,7 @@ impl Db {
                 scanned = stats.records_scanned,
                 upgraded = stats.records_upgraded,
                 skipped = stats.records_skipped,
+                errored = stats.records_errored,
                 duration = ?stats.duration,
                 "Database upgrade completed successfully"
             );
@@ -440,7 +809,7 @@ impl Db {
     }
 
     // Metric byte counters accumulate bounded DB record sizes — overflow is not reachable.
-    fn get_payload(&self, height: Height) -> Result<Option<ExecutionPayloadV3>, StoreError> {
+    fn get_payload(&self, height: Height) -> Result<Option<ArcPayload>, StoreError> {
         let start = Instant::now();
         let mut read_bytes = 0;
 
@@ -455,7 +824,7 @@ impl Db {
                 {
                     read_bytes += bytes.len();
                 }
-                decode_execution_payload(&bytes)
+                decode_decided_payload(&bytes)
             })
             .transpose()
             .map_err(StoreError::from)?;
@@ -465,33 +834,61 @@ impl Db {
         Ok(payload)
     }
 
+    /// Bytes one [`Self::recorded_history_min_height`] lookup reads: the key always, the
+    /// height value only when a floor is recorded. Returned as `(value, key)`.
+    fn history_floor_read_cost(floor: Option<Height>) -> (usize, usize) {
+        (
+            floor.map_or(0, |_| size_of::<Height>()),
+            MIN_HISTORY_HEIGHT_KEY.len(),
+        )
+    }
+
     /// Get the commit certificate for the given height.
     /// - height: The height to get the certificate for. If None, get the latest certificate.
+    ///
+    /// A height below the recorded history floor reads as absent even when the row is still
+    /// on disk, so every read path answers the same question as the range APIs and as the
+    /// floor advertised to peers. The latest certificate is resolved to its height first and
+    /// then gated the same way, so it is withheld too while the floor sits above the tip.
     fn get_certificate(
         &self,
         height: Option<Height>,
     ) -> Result<Option<StoredCommitCertificate>, StoreError> {
         let start = Instant::now();
-        let mut read_bytes = 0;
+        let mut read_bytes = 0usize;
 
         let tx = self.db.begin_read()?;
+        let floor = Self::recorded_history_min_height(&tx)?;
+        let (floor_bytes, floor_key_bytes) = Self::history_floor_read_cost(floor);
+        read_bytes = read_bytes.saturating_add(floor_bytes);
+
         let table = tx.open_table(CERTIFICATES_TABLE)?;
 
-        let bytes = if let Some(height) = height {
-            table.get(&height)?.map(|v| v.value())
-        } else {
-            table.last()?.map(|(_, v)| v.value())
+        let bytes = match height {
+            Some(height) if floor.is_none_or(|floor| height >= floor) => {
+                table.get(&height)?.map(|v| v.value())
+            }
+            None => table.last()?.and_then(|(key, value)| {
+                floor
+                    .is_none_or(|floor| key.value() >= floor)
+                    .then(|| value.value())
+            }),
+            _ => None,
         };
 
-        let result = bytes.and_then(|bytes| {
-            #[allow(clippy::arithmetic_side_effects)]
-            {
-                read_bytes += bytes.len();
-            }
-            decode_certificate(&bytes).ok()
-        });
+        let result = bytes
+            .map(|bytes| {
+                read_bytes = read_bytes.saturating_add(bytes.len());
+                decode_certificate(&bytes)
+            })
+            .transpose()
+            .map_err(StoreError::from)?;
 
-        self.update_read_metrics(read_bytes, size_of::<Height>(), start.elapsed());
+        self.update_read_metrics(
+            read_bytes,
+            size_of::<Height>().saturating_add(floor_key_bytes),
+            start.elapsed(),
+        );
 
         Ok(result)
     }
@@ -512,7 +909,7 @@ impl Db {
                     {
                         read_bytes += bytes.len();
                     }
-                    decode_execution_payload(&bytes)
+                    decode_decided_payload(&bytes)
                 })
                 .transpose()
                 .map_err(StoreError::from)?
@@ -520,29 +917,40 @@ impl Db {
 
         let certificate = if payload.is_some() {
             let table = tx.open_table(CERTIFICATES_TABLE)?;
-            let value = table.get(&height)?;
-            value.and_then(|value| {
-                let bytes = value.value();
-                #[allow(clippy::arithmetic_side_effects)]
-                {
-                    read_bytes += bytes.len();
-                }
-                decode_certificate(&bytes).ok()
-            })
+            table
+                .get(&height)?
+                .map(|value| {
+                    let bytes = value.value();
+                    #[allow(clippy::arithmetic_side_effects)]
+                    {
+                        read_bytes += bytes.len();
+                    }
+                    decode_certificate(&bytes)
+                })
+                .transpose()
+                .map_err(StoreError::from)?
         } else {
             None
         };
 
         self.update_read_metrics(read_bytes, size_of::<Height>(), start.elapsed());
 
-        let decided_block = payload.zip(certificate).map(|(execution_payload, cert)| {
-            DecidedBlock::new(execution_payload, cert.certificate)
-        });
+        // Both rows come from one snapshot, so a mismatch means the two tables disagree.
+        // A corrupt row surfaces as an error rather than taking down the reader.
+        let decided_block = payload
+            .zip(certificate)
+            .map(|(execution_payload, cert)| DecidedBlock::new(execution_payload, cert.certificate))
+            .transpose()?;
 
         Ok(decided_block)
     }
 
     /// Store the decided block and its certificate.
+    ///
+    /// A height is decided once. Re-storing the same decision is a no-op, and
+    /// storing a different one is refused: overwriting would replace the
+    /// payload, drop signatures a later `extend_certificate` added, and
+    /// downgrade the stored certificate type.
     fn insert_decided_block(
         &self,
         decided_block: DecidedBlock,
@@ -554,9 +962,34 @@ impl Db {
         let height = decided_block.height();
         let tx = self.db.begin_write()?;
 
+        let block_bytes = encode_decided_payload(&decided_block.execution_payload);
+
         {
             let mut blocks = tx.open_table(DECIDED_BLOCKS_TABLE)?;
-            let block_bytes = encode_execution_payload(&decided_block.execution_payload);
+
+            if let Some(existing) = blocks.get(&height)? {
+                let stored_payload = decode_decided_payload(&existing.value())?;
+                drop(existing);
+
+                let stored = {
+                    let certificates = tx.open_table(CERTIFICATES_TABLE)?;
+                    certificates
+                        .get(&height)?
+                        .map(|value| decode_certificate(&value.value()))
+                        .transpose()?
+                };
+
+                check_decided_block_matches(
+                    height,
+                    &stored_payload,
+                    &decided_block.execution_payload,
+                    stored.as_ref().map(|s| &s.certificate),
+                    &decided_block.certificate,
+                )?;
+
+                return Ok(());
+            }
+
             #[allow(clippy::arithmetic_side_effects)]
             {
                 write_bytes += block_bytes.len();
@@ -725,76 +1158,113 @@ impl Db {
 
     /// Get proposal monitor data for the given height.
     /// - height: The height to get the data for. If None, get the latest.
+    ///
+    /// A height below the history floor reads as absent even when the row is still on disk,
+    /// matching the range reader and the other single-height getters.
     fn get_proposal_monitor_data(
         &self,
         height: Option<Height>,
     ) -> Result<Option<ProposalMonitor>, StoreError> {
         let start = Instant::now();
-        let mut read_bytes = 0;
+        let mut read_bytes = 0usize;
 
         let tx = self.db.begin_read()?;
+        let floor = Self::recorded_history_min_height(&tx)?;
+        let (floor_bytes, floor_key_bytes) = Self::history_floor_read_cost(floor);
+        read_bytes = read_bytes.saturating_add(floor_bytes);
+
         let table = tx.open_table(PROPOSAL_MONITOR_DATA_TABLE)?;
 
-        let bytes = if let Some(height) = height {
-            table.get(&height)?.map(|v| v.value())
-        } else {
-            table.last()?.map(|(_, v)| v.value())
+        let resolved = match height {
+            Some(height) => Some(height),
+            None => table.last()?.map(|(key, _)| key.value()),
+        };
+
+        let bytes = match resolved {
+            Some(height) if floor.is_none_or(|floor| height >= floor) => {
+                table.get(&height)?.map(|v| v.value())
+            }
+            _ => None,
         };
 
         let data = bytes
             .map(|bytes| {
-                #[allow(clippy::arithmetic_side_effects)]
-                {
-                    read_bytes += bytes.len();
-                }
+                read_bytes = read_bytes.saturating_add(bytes.len());
                 decode_proposal_monitor_data(&bytes)
             })
             .transpose()
             .map_err(StoreError::from)?;
 
-        self.update_read_metrics(read_bytes, size_of::<Height>(), start.elapsed());
+        self.update_read_metrics(
+            read_bytes,
+            size_of::<Height>().saturating_add(floor_key_bytes),
+            start.elapsed(),
+        );
 
         Ok(data)
     }
 
     /// Get misbehavior evidence for the given height.
     /// - height: The height when the evidence was collected. If None, use the latest height.
+    ///
+    /// An absent row inside the served history means the node observed no misbehavior, so it
+    /// reads as empty evidence. Below the history floor that claim cannot be made: the node
+    /// never held the height, so it reads as absent instead.
     fn get_misbehavior_evidence(
         &self,
         height: Option<Height>,
     ) -> Result<Option<StoredMisbehaviorEvidence>, StoreError> {
         let start = Instant::now();
-        let mut read_bytes = 0;
+        let mut read_bytes = 0usize;
+        let mut key_read_bytes = 0usize;
 
-        let Some(max_height) = self.max_height()? else {
-            // No blocks yet
-            return Ok(None);
+        let tx = self.db.begin_read()?;
+        let max_height = {
+            let certificates = tx.open_table(CERTIFICATES_TABLE)?;
+            let Some((height, certificate)) = certificates.last()? else {
+                // No blocks yet
+                return Ok(None);
+            };
+            read_bytes = read_bytes.saturating_add(certificate.value().len());
+            key_read_bytes = key_read_bytes.saturating_add(size_of::<Height>());
+            height.value()
         };
 
         // Determine the effective height to query
         let height = match height {
-            Some(height) if height > max_height => return Ok(None),
+            Some(height) if height > max_height => {
+                self.update_read_metrics(read_bytes, key_read_bytes, start.elapsed());
+                return Ok(None);
+            }
             Some(height) => height,
             None => max_height,
         };
 
-        let tx = self.db.begin_read()?;
+        let floor = Self::recorded_history_min_height(&tx)?;
+        let (floor_bytes, floor_key_bytes) = Self::history_floor_read_cost(floor);
+        read_bytes = read_bytes.saturating_add(floor_bytes);
+        key_read_bytes = key_read_bytes.saturating_add(floor_key_bytes);
+
+        if floor.is_some_and(|floor| height < floor) {
+            self.update_read_metrics(read_bytes, key_read_bytes, start.elapsed());
+
+            return Ok(None);
+        }
+
         let table = tx.open_table(MISBEHAVIOR_EVIDENCE_TABLE)?;
 
         let bytes = table.get(&height)?.map(|v| v.value());
+        key_read_bytes = key_read_bytes.saturating_add(size_of::<Height>());
 
         let evidence = bytes
             .map(|bytes| {
-                #[allow(clippy::arithmetic_side_effects)]
-                {
-                    read_bytes += bytes.len();
-                }
+                read_bytes = read_bytes.saturating_add(bytes.len());
                 decode_misbehavior_evidence(&bytes)
             })
             .transpose()
             .map_err(StoreError::from)?;
 
-        self.update_read_metrics(read_bytes, size_of::<Height>(), start.elapsed());
+        self.update_read_metrics(read_bytes, key_read_bytes, start.elapsed());
 
         // Return empty evidence if no record found
         Ok(Some(evidence.unwrap_or_else(|| {
@@ -805,42 +1275,65 @@ impl Db {
     /// Get invalid payloads for the given height.
     ///
     /// - height: The height to get the invalid payloads for. If None, use the latest height.
+    ///
+    /// An absent row inside the served history means the node recorded no invalid payload, so
+    /// it reads as empty. Below the history floor that claim cannot be made: the node never
+    /// held the height, so it reads as absent instead.
     fn get_invalid_payloads(
         &self,
         height: Option<Height>,
     ) -> Result<Option<StoredInvalidPayloads>, StoreError> {
         let start = Instant::now();
-        let mut read_bytes = 0;
+        let mut read_bytes = 0usize;
+        let mut key_read_bytes = 0usize;
 
-        let Some(max_height) = self.max_height()? else {
-            // No blocks yet
-            return Ok(None);
+        let tx = self.db.begin_read()?;
+        let max_height = {
+            let certificates = tx.open_table(CERTIFICATES_TABLE)?;
+            let Some((height, certificate)) = certificates.last()? else {
+                // No blocks yet
+                return Ok(None);
+            };
+            read_bytes = read_bytes.saturating_add(certificate.value().len());
+            key_read_bytes = key_read_bytes.saturating_add(size_of::<Height>());
+            height.value()
         };
 
         // Determine the effective height to query
         let height = match height {
-            Some(height) if height > max_height => return Ok(None),
+            Some(height) if height > max_height => {
+                self.update_read_metrics(read_bytes, key_read_bytes, start.elapsed());
+                return Ok(None);
+            }
             Some(height) => height,
             None => max_height,
         };
 
-        let tx = self.db.begin_read()?;
+        let floor = Self::recorded_history_min_height(&tx)?;
+        let (floor_bytes, floor_key_bytes) = Self::history_floor_read_cost(floor);
+        read_bytes = read_bytes.saturating_add(floor_bytes);
+        key_read_bytes = key_read_bytes.saturating_add(floor_key_bytes);
+
+        if floor.is_some_and(|floor| height < floor) {
+            self.update_read_metrics(read_bytes, key_read_bytes, start.elapsed());
+
+            return Ok(None);
+        }
+
         let table = tx.open_table(INVALID_PAYLOADS_TABLE)?;
 
         let bytes = table.get(&height)?.map(|v| v.value());
+        key_read_bytes = key_read_bytes.saturating_add(size_of::<Height>());
 
         let payloads = bytes
             .map(|bytes| {
-                #[allow(clippy::arithmetic_side_effects)]
-                {
-                    read_bytes += bytes.len();
-                }
+                read_bytes = read_bytes.saturating_add(bytes.len());
                 decode_invalid_payloads(&bytes)
             })
             .transpose()
             .map_err(StoreError::from)?;
 
-        self.update_read_metrics(read_bytes, size_of::<Height>(), start.elapsed());
+        self.update_read_metrics(read_bytes, key_read_bytes, start.elapsed());
 
         // Return empty payloads if no record found
         Ok(Some(
@@ -893,11 +1386,14 @@ impl Db {
     ///
     /// The window `[earliest, head]` comes from the certificates table in
     /// the same read transaction, so the window and the data rows are one
-    /// consistent snapshot.
+    /// consistent snapshot. `earliest` is the floor this node serves, not the
+    /// first row on disk: pipeline sync leaves a permanent gap above the old
+    /// history, and heights inside it are unavailable however many rows sit
+    /// below them.
     ///
     /// `on_missing` decides what an absent row inside the window means for
-    /// the queried table: a synthesized item or a failure. Rows are read until
-    /// they reach `max_bytes`; the first unread height becomes the page cursor.
+    /// the queried table: a synthesized item or a failure. Pass `None` to
+    /// skip holes (sparse present-rows reads).
     fn read_height_range<T>(
         &self,
         table: redb::TableDefinition<HeightKey, Vec<u8>>,
@@ -910,7 +1406,8 @@ impl Db {
         self.read_height_range_inner(table, from, count, max_bytes, decode, Some(on_missing))
     }
 
-    /// Like [`Self::read_height_range`], but skips absent rows inside the window.
+    /// Like [`Self::read_height_range`], but absent rows inside the window are
+    /// skipped (sparse tables such as proposal-monitor for telemetry).
     fn read_present_height_range<T>(
         &self,
         table: redb::TableDefinition<HeightKey, Vec<u8>>,
@@ -929,6 +1426,9 @@ impl Db {
         )
     }
 
+    /// Reads rows until they reach `max_bytes`, then stops and reports the
+    /// first height left unread. Each row is measured before it is decoded,
+    /// so a row beyond the budget is never expanded.
     fn read_height_range_inner<T, F>(
         &self,
         table: redb::TableDefinition<HeightKey, Vec<u8>>,
@@ -945,25 +1445,19 @@ impl Db {
         let mut read_bytes = 0usize;
         let mut key_read_bytes = 0usize;
 
-        let to = count
-            .checked_sub(1)
-            .and_then(|offset| from.as_u64().checked_add(offset))
-            .ok_or_else(|| {
-                StoreError::other(format!("invalid height range: from={from}, count={count}"))
-            })?;
-
+        let to = inclusive_range_end(from, count)?;
         let tx = self.db.begin_read()?;
-        let (earliest, head) = {
-            // Opening CERTIFICATES_TABLE to know the height window because other tables are sparse
-            let certs = tx.open_table(CERTIFICATES_TABLE)?;
-            match (certs.first()?, certs.last()?) {
-                (Some((first, _)), Some((last, _))) => (first.value(), last.value()),
-                _ => return Ok(None),
-            }
+        let recorded_floor = Self::recorded_history_min_height(&tx)?;
+        let (floor_bytes, floor_key_bytes) = Self::history_floor_read_cost(recorded_floor);
+        read_bytes = read_bytes.saturating_add(floor_bytes);
+        key_read_bytes = key_read_bytes.saturating_add(floor_key_bytes);
+
+        let Some((stored_first, head)) = certificate_height_window(&tx)? else {
+            return Ok(None);
         };
+        let earliest = recorded_floor.map_or(stored_first, |floor| floor.max(stored_first));
 
         let table = tx.open_table(table)?;
-
         let mut items = Vec::new();
         let mut failures: Vec<(Height, RangeFailureReason)> = Vec::new();
         let mut budget = max_bytes;
@@ -971,13 +1465,15 @@ impl Db {
 
         for h in from.as_u64()..=to {
             let height = Height::new(h);
-
-            if let Some(reason) = height_outside_window_reason(height, earliest, head) {
+            if let Some(reason) = height_outside_window_reason(height, stored_first, earliest, head)
+            {
                 failures.push((height, reason));
                 continue;
             }
+
             key_read_bytes = key_read_bytes.saturating_add(size_of::<Height>());
             let Some(value) = table.get(&height)? else {
+                // No `on_missing` means a sparse read: skip the hole.
                 if let Some(map) = &on_missing {
                     match map(height) {
                         Ok(item) => items.push(item),
@@ -1007,15 +1503,10 @@ impl Db {
 
         self.update_read_metrics(read_bytes, key_read_bytes, start.elapsed());
 
-        let result = match failures.first() {
-            None => RangeQueryResult::Complete(items),
-            Some(&(_, reason)) => RangeQueryResult::Unavailable {
-                reason,
-                failed_heights: failures.into_iter().map(|(height, _)| height).collect(),
-            },
-        };
-
-        Ok(Some(HeightRangePage::new(result, next)))
+        Ok(Some(HeightRangePage::new(
+            finish_range_query(items, failures),
+            next,
+        )))
     }
 
     /// Get commit certificates for heights `from..=from+count-1`.
@@ -1072,7 +1563,12 @@ impl Db {
         )
     }
 
-    /// Present proposal-monitor rows in `from..=from+count-1`, skipping holes.
+    /// Present proposal-monitor rows in `from..=from+count-1`.
+    ///
+    /// Unlike [`Self::get_proposal_monitor_data_range`], holes inside the
+    /// retained window are skipped rather than making the whole range
+    /// `Unavailable`. Pruned, above-head, and undecodable heights still fail
+    /// the range (same classification as the dense reader).
     fn get_proposal_monitor_data_present(
         &self,
         from: Height,
@@ -1120,7 +1616,7 @@ impl Db {
         let tx = self.db.begin_read()?;
         let table = tx.open_table(UNDECIDED_BLOCKS_TABLE)?;
 
-        let value = if let Ok(Some(value)) = table.get(&(height, round, block_hash)) {
+        let value = if let Some(value) = table.get(&(height, round, block_hash))? {
             let bytes = value.value();
             #[allow(clippy::arithmetic_side_effects)]
             {
@@ -1174,38 +1670,40 @@ impl Db {
         let tx = self.db.begin_read()?;
         let table = tx.open_table(UNDECIDED_BLOCKS_TABLE)?;
 
-        // Iterate through all entries to find one that matches height and block_hash
-        for result in table.iter()? {
+        // Round::Nil serializes to -1 and BlockHash::ZERO is all zeros, so these are
+        // the minimum (round, hash) values — the range covers every entry at `height`
+        // regardless of round or block hash, bounding the scan to that height.
+        let range_start = (height, Round::Nil, BlockHash::ZERO);
+        let range_end = (height.increment(), Round::Nil, BlockHash::ZERO);
+
+        let mut block = None;
+        for result in table.range(range_start..range_end)? {
             let (key, value) = result?;
             let (key_height, _key_round, key_block_hash) = key.value();
+            debug_assert_eq!(key_height, height);
 
-            if key_height == height && key_block_hash == block_hash {
+            if key_block_hash == block_hash {
                 let bytes = value.value();
                 #[allow(clippy::arithmetic_side_effects)]
                 {
                     read_bytes += bytes.len();
                 }
 
-                let block = decode_block(&bytes)?;
-                if predicate(&block) {
-                    self.update_read_metrics(
-                        read_bytes,
-                        size_of::<(Height, BlockHash)>(),
-                        start.elapsed(),
-                    );
-
-                    return Ok(Some(block));
+                let decoded = decode_block(&bytes)?;
+                if predicate(&decoded) {
+                    block = Some(decoded);
+                    break;
                 }
             }
         }
 
         self.update_read_metrics(
             read_bytes,
-            size_of::<(Height, BlockHash)>(),
+            size_of::<(Height, Round, BlockHash)>(),
             start.elapsed(),
         );
 
-        Ok(None)
+        Ok(block)
     }
 
     /// Get all undecided blocks for a given height and round (sync version)
@@ -1253,6 +1751,64 @@ impl Db {
         self.update_read_metrics(read_bytes, key_bytes, start.elapsed());
 
         Ok(blocks)
+    }
+
+    /// Return the hashes of the undecided blocks stored for `height` and `round`,
+    /// without reading the blocks.
+    fn get_undecided_block_hashes(
+        &self,
+        height: Height,
+        round: Round,
+    ) -> Result<Vec<BlockHash>, StoreError> {
+        let start = Instant::now();
+
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(UNDECIDED_BLOCKS_TABLE)?;
+
+        let range =
+            (height, round, BlockHash::ZERO)..=(height, round, BlockHash::repeat_byte(u8::MAX));
+        let hashes = table
+            .range(range)?
+            .map(|result| result.map(|(key, _)| key.value().2))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let key_bytes = size_of::<(Height, Round, BlockHash)>().saturating_mul(hashes.len());
+        self.update_read_metrics(0, key_bytes, start.elapsed());
+
+        Ok(hashes)
+    }
+
+    /// Return the round and hash of every undecided block stored for `height`,
+    /// without reading the blocks.
+    fn get_undecided_block_keys(
+        &self,
+        height: Height,
+    ) -> Result<Vec<(Round, BlockHash)>, StoreError> {
+        let start = Instant::now();
+
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(UNDECIDED_BLOCKS_TABLE)?;
+
+        let range = (height, Round::Nil, BlockHash::ZERO)
+            ..=(
+                height,
+                Round::new(u32::MAX),
+                BlockHash::repeat_byte(u8::MAX),
+            );
+        let keys = table
+            .range(range)?
+            .map(|result| {
+                result.map(|(key, _)| {
+                    let (_, round, hash) = key.value();
+                    (round, hash)
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let key_bytes = size_of::<(Height, Round, BlockHash)>().saturating_mul(keys.len());
+        self.update_read_metrics(0, key_bytes, start.elapsed());
+
+        Ok(keys)
     }
 
     fn insert_undecided_block(
@@ -1309,40 +1865,54 @@ impl Db {
             .collect::<Vec<_>>())
     }
 
-    fn get_pending_proposal_parts(
+    /// Return the keys of the pending rows stored for `height` and `round`,
+    /// without reading their values.
+    fn get_pending_proposal_parts_keys(
         &self,
         height: Height,
         round: Round,
-    ) -> Result<Vec<PendingPartsRow>, StoreError> {
+    ) -> Result<Vec<PendingPartsRowKey>, StoreError> {
         let start = Instant::now();
-        let mut read_bytes = 0;
 
         let tx = self.db.begin_read()?;
         let table = tx.open_table(PENDING_PROPOSAL_PARTS_TABLE)?;
 
-        let mut proposals = Vec::new();
-        for result in table.iter()? {
-            let (key, value) = result?;
-            let key = key.value();
-            let (h, r, _) = key;
+        let range =
+            (height, round, BlockHash::ZERO)..=(height, round, BlockHash::repeat_byte(u8::MAX));
+        let keys = table
+            .range(range)?
+            .map(|result| result.map(|(key, _)| key.value()))
+            .collect::<Result<Vec<_>, _>>()?;
 
-            if h == height && r == round {
-                let bytes = value.value();
-                #[allow(clippy::arithmetic_side_effects)]
-                {
-                    read_bytes += bytes.len();
-                }
+        let key_bytes = size_of::<PendingPartsRowKey>().saturating_mul(keys.len());
+        self.update_read_metrics(0, key_bytes, start.elapsed());
 
-                let parts = decode_proposal_parts(&bytes)?;
-                proposals.push(PendingPartsRow { key, parts });
-            }
-        }
+        Ok(keys)
+    }
 
-        #[allow(clippy::arithmetic_side_effects)]
-        let key_bytes = size_of::<(Height, Round, BlockHash)>() * proposals.len();
-        self.update_read_metrics(read_bytes, key_bytes, start.elapsed());
+    /// Read and decode the pending row stored under `key`, or `None` if there is none.
+    fn get_pending_proposal_parts_row(
+        &self,
+        key: PendingPartsRowKey,
+    ) -> Result<Option<ProposalParts>, StoreError> {
+        let start = Instant::now();
 
-        Ok(proposals)
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(PENDING_PROPOSAL_PARTS_TABLE)?;
+
+        let Some(value) = table.get(&key)? else {
+            return Ok(None);
+        };
+        let bytes = value.value();
+        let parts = decode_proposal_parts(&bytes)?;
+
+        self.update_read_metrics(
+            bytes.len(),
+            size_of::<PendingPartsRowKey>(),
+            start.elapsed(),
+        );
+
+        Ok(Some(parts))
     }
 
     /// Return the total number of stored pending proposal parts.
@@ -1550,6 +2120,20 @@ impl Db {
         table: redb::TableDefinition<HeightKey, Vec<u8>>,
         label: &str,
     ) -> Result<Vec<Height>, StoreError> {
+        self.prune_height_table_batch_with(retain_height, table, label, |_| Ok(()))
+    }
+
+    /// As [`Self::prune_height_table_batch`], with `with_removals` run against the pruning
+    /// write transaction once the batch has been removed and its table handle released.
+    /// State derived from the removals commits with them rather than paying for a second
+    /// durable commit. Not called when the batch is empty, since nothing was removed.
+    fn prune_height_table_batch_with(
+        &self,
+        retain_height: Height,
+        table: redb::TableDefinition<HeightKey, Vec<u8>>,
+        label: &str,
+        with_removals: impl FnOnce(&redb::WriteTransaction) -> Result<(), StoreError>,
+    ) -> Result<Vec<Height>, StoreError> {
         let start = Instant::now();
 
         let curr_height = self.max_height()?.unwrap_or_default();
@@ -1578,6 +2162,7 @@ impl Db {
                 let _ = t.remove(h)?;
             }
         }
+        with_removals(&tx_write)?;
         tx_write.commit()?;
 
         let first_pruned = keys.first().expect("'keys' should not be empty").as_u64();
@@ -1612,7 +2197,29 @@ impl Db {
     /// Prune up to PRUNE_BATCH_LIMIT historical certificates below retain_height.
     /// This should only run when pruning is enabled.
     fn prune_historical_certs(&self, retain_height: Height) -> Result<Vec<Height>, StoreError> {
-        self.prune_height_table_batch(retain_height, CERTIFICATES_TABLE, "certificates")
+        self.prune_height_table_batch_with(
+            retain_height,
+            CERTIFICATES_TABLE,
+            "certificates",
+            |tx| {
+                // A batch can stop short of retain_height, so the floor is the first
+                // certificate still stored. retain_height only applies once the table
+                // has been emptied.
+                let floor = {
+                    let certificates = tx.open_table(CERTIFICATES_TABLE)?;
+                    certificates
+                        .first()?
+                        .map(|(height, _)| height.value())
+                        .unwrap_or(retain_height)
+                };
+
+                if Self::raise_history_min_height(tx, floor)? {
+                    self.metrics.add_write_bytes(size_of::<Height>() as u64);
+                }
+
+                Ok(())
+            },
+        )
     }
 
     /// Prune up to PRUNE_BATCH_LIMIT blocks below (current_height - `RETH_AMNESIA_HEIGHT_COUNT`).
@@ -1667,8 +2274,141 @@ impl Db {
         Ok(None)
     }
 
+    /// Last acknowledged telemetry height, or `None` if unset / table missing.
+    fn get_telemetry_cursor(&self) -> Result<Option<Height>, StoreError> {
+        let tx = self.db.begin_read()?;
+        let table = match tx.open_table(TELEMETRY_METADATA_TABLE) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(table
+            .get(TELEMETRY_CURSOR_KEY)?
+            .map(|v| Height::new(v.value())))
+    }
+
+    fn set_telemetry_cursor(&self, height: Height) -> Result<(), StoreError> {
+        // ADR-0008: non-durable so telemetry avoids a blocking fsync. Made durable
+        // by the next consensus Immediate commit (parasitic durability); unclean
+        // shutdown may roll the cursor back and resend per-height records (at-least-once).
+        let mut tx = self.db.begin_write()?;
+        tx.set_durability(redb::Durability::None);
+        {
+            let mut table = tx.open_table(TELEMETRY_METADATA_TABLE)?;
+            table.insert(TELEMETRY_CURSOR_KEY, height.as_u64())?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn clear_telemetry_cursor(&self) -> Result<(), StoreError> {
+        // Startup-only path (discard when telemetry is disabled). Keep default
+        // Immediate durability so an unclean shutdown cannot resurrect a stale
+        // cursor and defeat the no-backfill-on-re-enable guarantee.
+        let tx = self.db.begin_write()?;
+        {
+            let mut table = tx.open_table(TELEMETRY_METADATA_TABLE)?;
+            table.remove(TELEMETRY_CURSOR_KEY)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn min_height(&self) -> Result<Option<Height>, StoreError> {
         self.limit_height(true)
+    }
+
+    fn recorded_history_min_height(
+        tx: &redb::ReadTransaction,
+    ) -> Result<Option<Height>, StoreError> {
+        let metadata = tx.open_table(HISTORY_METADATA_TABLE)?;
+
+        Ok(metadata
+            .get(MIN_HISTORY_HEIGHT_KEY)?
+            .map(|height| height.value()))
+    }
+
+    fn history_min_height(&self) -> Result<Option<Height>, StoreError> {
+        let start = Instant::now();
+        let tx = self.db.begin_read()?;
+        let recorded_min = Self::recorded_history_min_height(&tx)?;
+        let stored_min = tx
+            .open_table(CERTIFICATES_TABLE)?
+            .first()?
+            .map(|(height, _)| height.value());
+        let result = recorded_min.max(stored_min);
+
+        // Only the recorded floor is deserialised; the certificate is read for its key alone.
+        let read_bytes = recorded_min.map_or(0, |_| size_of::<Height>());
+        let key_read_bytes = MIN_HISTORY_HEIGHT_KEY
+            .len()
+            .saturating_add(size_of::<Height>());
+        self.update_read_metrics(read_bytes, key_read_bytes, start.elapsed());
+
+        Ok(result)
+    }
+
+    /// Raise the recorded certificate-history floor to `height` within `tx`, reporting
+    /// whether it moved. The caller owns the commit, so the floor can ride along with the
+    /// write that caused it to move.
+    fn raise_history_min_height(
+        tx: &redb::WriteTransaction,
+        height: Height,
+    ) -> Result<bool, StoreError> {
+        let mut metadata = tx.open_table(HISTORY_METADATA_TABLE)?;
+        let current = metadata
+            .get(MIN_HISTORY_HEIGHT_KEY)?
+            .map(|height| height.value());
+
+        if current.is_some_and(|current| height <= current) {
+            return Ok(false);
+        }
+
+        metadata.insert(MIN_HISTORY_HEIGHT_KEY, height)?;
+
+        Ok(true)
+    }
+
+    /// Raise the recorded certificate-history floor to `height` if it is above the current one.
+    /// Called after pipeline sync; pruning raises the floor inside its own transaction.
+    /// The unchanged case is settled without a commit.
+    fn advance_history_min_height(&self, height: Height) -> Result<(), StoreError> {
+        let start = Instant::now();
+
+        let recorded = {
+            let tx = self.db.begin_read()?;
+            Self::recorded_history_min_height(&tx)?
+        };
+
+        // Return before opening a write transaction when the floor already holds: redb
+        // commits durably even when no table changed, and this runs once per decided block.
+        if recorded.is_some_and(|current| height <= current) {
+            self.update_read_metrics(
+                size_of::<Height>(),
+                MIN_HISTORY_HEIGHT_KEY.len(),
+                start.elapsed(),
+            );
+
+            return Ok(());
+        }
+
+        let tx = self.db.begin_write()?;
+
+        if !Self::raise_history_min_height(&tx, height)? {
+            self.update_read_metrics(
+                size_of::<Height>(),
+                MIN_HISTORY_HEIGHT_KEY.len(),
+                start.elapsed(),
+            );
+
+            return Ok(());
+        }
+
+        tx.commit()?;
+
+        self.update_write_metrics(size_of::<Height>(), start.elapsed());
+
+        Ok(())
     }
 
     fn max_height(&self) -> Result<Option<Height>, StoreError> {
@@ -1706,6 +2446,8 @@ impl Db {
         let _ = tx.open_table(PROPOSAL_MONITOR_DATA_TABLE)?;
         let _ = tx.open_table(MISBEHAVIOR_EVIDENCE_TABLE)?;
         let _ = tx.open_table(INVALID_PAYLOADS_TABLE)?;
+        let _ = tx.open_table(TELEMETRY_METADATA_TABLE)?;
+        let _ = tx.open_table(HISTORY_METADATA_TABLE)?;
 
         tx.commit()?;
 
@@ -1728,27 +2470,17 @@ impl Db {
     }
 }
 
-/// Whether to perform database schema upgrade on startup or skip it.
+/// Whether to convert existing records to a newer format on startup. The schema
+/// version is checked either way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DbUpgrade {
-    /// Skip database schema upgrade on startup.
+    /// Leave existing records as they are. Upgrades that only change the version
+    /// number still run, up to the first one that would convert records.
     Skip,
 
     /// Perform database schema upgrade on startup if needed.
     #[default]
     Perform,
-}
-
-/// Pending proposal parts read from the store, with the key of the row they came from.
-///
-/// [`ProposalParts::pending_key`] mixes in `pol_round`, which decoding pins to
-/// [`Round::Nil`]. A row written by a build that stored a non-nil value is keyed by a
-/// digest the decoded parts do not reproduce, so removal must use [`Self::key`] rather
-/// than recompute it.
-#[derive(Clone, Debug)]
-pub struct PendingPartsRow {
-    pub key: PendingPartsRowKey,
-    pub parts: ProposalParts,
 }
 
 /// Internal store for the application data.
@@ -1761,7 +2493,7 @@ impl Store {
     /// Open the store.
     /// - path: The path to the store.
     /// - metrics: The metrics to use for the store.
-    /// - skip_db_upgrade: Skip database schema upgrade on startup.
+    /// - db_upgrade: Whether to convert existing records to a newer format; see [`DbUpgrade`].
     /// - cache_size: Cache size in bytes for the database page cache.
     pub async fn open(
         path: impl AsRef<Path>,
@@ -1789,18 +2521,45 @@ impl Store {
         tokio::task::spawn_blocking(move || db.min_height()).await?
     }
 
+    /// Get the minimum height available for certificate history.
+    pub async fn history_min_height(&self) -> Result<Option<Height>, StoreError> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.history_min_height()).await?
+    }
+
+    /// Advance the minimum height available for certificate history.
+    pub async fn advance_history_min_height(&self, height: Height) -> Result<(), StoreError> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.advance_history_min_height(height)).await?
+    }
+
     /// Get the maximum height in the DB.
     pub async fn max_height(&self) -> Result<Option<Height>, StoreError> {
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || db.max_height()).await?
     }
 
+    /// Last acknowledged telemetry height (ADR-0008), or `None` if unset.
+    pub async fn get_telemetry_cursor(&self) -> Result<Option<Height>, StoreError> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.get_telemetry_cursor()).await?
+    }
+
+    pub async fn set_telemetry_cursor(&self, height: Height) -> Result<(), StoreError> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.set_telemetry_cursor(height)).await?
+    }
+
+    /// Discard the telemetry cursor, so a later re-enable starts from the
+    /// current height instead of backfilling history.
+    pub async fn clear_telemetry_cursor(&self) -> Result<(), StoreError> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.clear_telemetry_cursor()).await?
+    }
+
     /// Get the execution layer payload for the given height.
     /// - height: The height to get the EL payload for.
-    pub async fn get_payload(
-        &self,
-        height: Height,
-    ) -> Result<Option<ExecutionPayloadV3>, StoreError> {
+    pub async fn get_payload(&self, height: Height) -> Result<Option<ArcPayload>, StoreError> {
         let db = Arc::clone(&self.db);
 
         tokio::task::spawn_blocking(move || db.get_payload(height)).await?
@@ -1832,10 +2591,10 @@ impl Store {
     pub async fn store_decided_block(
         &self,
         certificate: CommitCertificate<ArcContext>,
-        execution_payload: ExecutionPayloadV3,
+        execution_payload: ArcPayload,
         proposer: Address,
     ) -> Result<(), StoreError> {
-        let decided_block = DecidedBlock::new(execution_payload, certificate);
+        let decided_block = DecidedBlock::new(execution_payload, certificate)?;
 
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || db.insert_decided_block(decided_block, proposer))
@@ -1978,6 +2737,7 @@ impl Store {
         })
         .await?
     }
+
     /// Get invalid payloads for heights `from..=from+count-1`, resolved
     /// against one database snapshot. Heights inside the available window
     /// without a record yield empty payloads.
@@ -2081,6 +2841,28 @@ impl Store {
         tokio::task::spawn_blocking(move || db.get_undecided_blocks(height, round)).await?
     }
 
+    /// Lists the hashes of the undecided blocks stored for the given height and round.
+    ///
+    /// Pair with [`Self::get_undecided_block`] to load the blocks one at a time.
+    pub async fn get_undecided_block_hashes(
+        &self,
+        height: Height,
+        round: Round,
+    ) -> Result<Vec<BlockHash>, StoreError> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.get_undecided_block_hashes(height, round)).await?
+    }
+
+    /// Lists the round and hash of every undecided block stored for the given height,
+    /// in key order, without reading the blocks.
+    pub async fn get_undecided_block_keys(
+        &self,
+        height: Height,
+    ) -> Result<Vec<(Round, BlockHash)>, StoreError> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.get_undecided_block_keys(height)).await?
+    }
+
     /// Stores a pending proposal
     /// Called by the application when receiving new proposals from peers.
     ///
@@ -2118,15 +2900,32 @@ impl Store {
         .await?
     }
 
-    /// Retrieves all pending proposal parts for a given height and round.
-    /// Called by the application when starting a new round and existing proposals need to be replayed.
-    pub async fn get_pending_proposal_parts(
+    /// Lists the keys of the pending rows stored for the given height and round.
+    ///
+    /// Pair with [`Self::get_pending_proposal_parts_row`] to load the rows one at a
+    /// time, so memory is bounded by one row rather than by everything peers stored.
+    ///
+    /// Remove a row under its listed key rather than a recomputed one:
+    /// [`ProposalParts::pending_key`] mixes in `pol_round`, which decoding pins to
+    /// [`Round::Nil`], so a row written by a build that stored a non-nil value is keyed
+    /// by a digest its decoded parts do not reproduce.
+    pub async fn get_pending_proposal_parts_keys(
         &self,
         height: Height,
         round: Round,
-    ) -> Result<Vec<PendingPartsRow>, StoreError> {
+    ) -> Result<Vec<PendingPartsRowKey>, StoreError> {
         let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || db.get_pending_proposal_parts(height, round)).await?
+        tokio::task::spawn_blocking(move || db.get_pending_proposal_parts_keys(height, round))
+            .await?
+    }
+
+    /// Reads the pending row stored under `key`, or `None` if it has been removed.
+    pub async fn get_pending_proposal_parts_row(
+        &self,
+        key: PendingPartsRowKey,
+    ) -> Result<Option<ProposalParts>, StoreError> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.get_pending_proposal_parts_row(key)).await?
     }
 
     /// Return the total number of stored pending proposal parts.
@@ -2149,8 +2948,8 @@ impl Store {
     /// Removes a pending proposal parts row without storing an undecided block.
     /// Used when the parts are rejected for good and will never be reprocessed.
     ///
-    /// Takes [`PendingPartsRow::key`], as read from the store, so that a row keyed on a
-    /// non-nil `pol_round` is removed under the key it was stored with.
+    /// Takes a key from [`Self::get_pending_proposal_parts_keys`], so that a row keyed on
+    /// a non-nil `pol_round` is removed under the key it was stored with.
     pub async fn remove_pending_proposal_parts(
         &self,
         key: PendingPartsRowKey,
@@ -2262,14 +3061,23 @@ mod tests {
 
     use alloy_rpc_types_engine::ExecutionPayloadV3;
     use arbitrary::Unstructured;
+    use arc_consensus_types::header::ArcHeaderFieldsV1;
+    use arc_consensus_types::payload::{ArcPayloadV1, EncryptedApsStateRoot};
     use arc_consensus_types::signing::Signature;
     use arc_consensus_types::{
-        Address, CommitSignature, ProposalData, ProposalFin, ProposalInit, ProposalPart, ValueId,
-        Vote, B256,
+        proto, Address, CommitSignature, ProposalData, ProposalFin, ProposalInit, ProposalPart,
+        ValueId, Vote, B256,
     };
+    use arc_shared::assertions::{assert_err_matches, assert_none, assert_ok, assert_some};
     use bytes::Bytes;
     use malachitebft_app_channel::app::types::core::Validity;
+    use malachitebft_proto::Protobuf;
+    use prost::Message as _;
+    use ssz::Encode;
     use tempfile::tempdir;
+
+    use crate::migrations::METADATA_TABLE;
+    use crate::versions::{ExecutionPayloadVersion, InvalidPayloadsVersion, SchemaVersion};
 
     const TEST_CACHE_SIZE: ByteSize = ByteSize::mib(64);
 
@@ -2283,6 +3091,157 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_skip_upgrade_still_refuses_a_newer_schema() {
+        use crate::migrations::METADATA_TABLE;
+        use crate::versions::DB_SCHEMA_VERSION;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db");
+
+        // Stamp a schema version from the future, as a newer binary would leave it.
+        {
+            let db = redb::Database::builder().create(&path).unwrap();
+            let tx = db.begin_write().unwrap();
+            {
+                let mut meta = tx.open_table(METADATA_TABLE).unwrap();
+                meta.insert("schema_version", DB_SCHEMA_VERSION.next())
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        // Skipping the upgrade must not skip the version check: opening a database
+        // this binary cannot decode has to fail here rather than mid-read.
+        let result = Store::open(
+            &path,
+            DbMetrics::default(),
+            DbUpgrade::Skip,
+            TEST_CACHE_SIZE,
+        )
+        .await
+        .err()
+        .expect("opening a newer schema must fail even with the upgrade skipped");
+
+        assert!(
+            matches!(result, StoreError::Decode(DecodeError::UnsupportedVersion(v)) if v == DB_SCHEMA_VERSION.next().as_u8()),
+            "expected UnsupportedVersion, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_skip_upgrade_records_the_version_for_a_new_database() {
+        use crate::versions::DB_SCHEMA_VERSION;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db");
+
+        // A fresh database opened with the upgrade skipped must still record its
+        // version, otherwise a later run reads it as unversioned and migrates from v0.
+        {
+            let _store = Store::open(
+                &path,
+                DbMetrics::default(),
+                DbUpgrade::Skip,
+                TEST_CACHE_SIZE,
+            )
+            .await
+            .unwrap();
+        }
+
+        let db = redb::Database::builder().open(&path).unwrap();
+        let tx = db.begin_read().unwrap();
+        let meta = tx.open_table(crate::migrations::METADATA_TABLE).unwrap();
+        assert_eq!(
+            meta.get("schema_version").unwrap().map(|v| v.value()),
+            Some(DB_SCHEMA_VERSION)
+        );
+    }
+
+    async fn schema_version_after_skipped_upgrade(
+        stamp: Option<SchemaVersion>,
+    ) -> Option<SchemaVersion> {
+        use crate::migrations::METADATA_TABLE;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db");
+
+        {
+            let db = redb::Database::builder().create(&path).unwrap();
+            if let Some(version) = stamp {
+                let tx = db.begin_write().unwrap();
+                {
+                    let mut meta = tx.open_table(METADATA_TABLE).unwrap();
+                    meta.insert("schema_version", version).unwrap();
+                }
+                tx.commit().unwrap();
+            }
+        }
+
+        let store = Store::open(
+            &path,
+            DbMetrics::default(),
+            DbUpgrade::Skip,
+            TEST_CACHE_SIZE,
+        )
+        .await
+        .unwrap();
+        drop(store);
+
+        let db = redb::Database::builder().open(&path).unwrap();
+        let tx = db.begin_read().unwrap();
+        let meta = tx.open_table(METADATA_TABLE).unwrap();
+        meta.get("schema_version").unwrap().map(|v| v.value())
+    }
+
+    #[tokio::test]
+    async fn test_skip_upgrade_advances_through_steps_with_nothing_to_migrate() {
+        // v1 -> v2 reads no records, so skipping the upgrade still records v2: this
+        // binary writes v2 evidence, and an older binary must refuse the database.
+        assert_eq!(
+            schema_version_after_skipped_upgrade(Some(SchemaVersion::V1)).await,
+            Some(SchemaVersion::V2)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_skip_upgrade_stops_at_a_step_with_records_to_migrate() {
+        // An unversioned database is v0, and v0 -> v1 rewrites records.
+        assert_eq!(
+            schema_version_after_skipped_upgrade(None).await,
+            Some(SchemaVersion::V0)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_open_succeeds_on_empty_preexisting_file() {
+        // A 0-byte file at the DB path (e.g. created by the OS before the process crashed)
+        // must be treated as a new database, not a legacy v0 database requiring migration.
+        // Previously needs_migration set the schema to V0, then migrate_certificates failed
+        // because no tables existed yet, leaving the DB permanently stuck.
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        std::fs::File::create(&db_path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&db_path).unwrap().len(),
+            0,
+            "precondition: file is empty"
+        );
+
+        let result = Store::open(
+            &db_path,
+            DbMetrics::default(),
+            DbUpgrade::Perform,
+            TEST_CACHE_SIZE,
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "Store::open must succeed on an empty pre-existing file: {:?}",
+            result.err()
+        );
     }
 
     async fn create_test_proposal_parts(
@@ -2302,10 +3261,435 @@ mod tests {
         ProposalParts::new(parts).unwrap()
     }
 
-    fn arbitrary_payload() -> ExecutionPayloadV3 {
+    async fn load_pending_parts(store: &Store, height: Height, round: Round) -> Vec<ProposalParts> {
+        let mut pending = Vec::new();
+        for key in store
+            .get_pending_proposal_parts_keys(height, round)
+            .await
+            .unwrap()
+        {
+            let parts = store.get_pending_proposal_parts_row(key).await.unwrap();
+            pending.push(parts.expect("listed row must load"));
+        }
+        pending
+    }
+
+    fn arbitrary_inner_payload() -> ExecutionPayloadV3 {
         Unstructured::new(&[0xab; 1024])
             .arbitrary::<ExecutionPayloadV3>()
             .unwrap()
+    }
+
+    fn arbitrary_legacy_payload() -> ArcPayload {
+        ArcPayload::Legacy(arbitrary_inner_payload())
+    }
+
+    /// The V1 counterpart of [`arbitrary_legacy_payload`], over the same inner execution
+    /// payload, so the two differ only in the variant.
+    fn arbitrary_v1_payload(height: u64) -> ArcPayload {
+        ArcPayload::V1(ArcPayloadV1::new(
+            arbitrary_inner_payload(),
+            ArcHeaderFieldsV1 {
+                height,
+                fork_id: 0,
+                timestamp_nanos: 0,
+                proposer: Address::new([0u8; 20]),
+                encrypted_aps_state_root: EncryptedApsStateRoot::ZERO,
+                next_block_validator_set_hash: B256::ZERO,
+            },
+        ))
+    }
+
+    fn consensus_block_at(height: Height, payload: ArcPayload) -> ConsensusBlock {
+        ConsensusBlock {
+            height,
+            round: Round::new(0),
+            valid_round: Round::Nil,
+            proposer: Address::new([0u8; 20]),
+            validity: Validity::Valid,
+            execution_payload: payload,
+            signature: None,
+        }
+    }
+
+    /// A Legacy payload and a V1 payload in the decided-payloads table, each read back through
+    /// the store.
+    #[tokio::test]
+    async fn decided_payloads_table_holds_both_variants() {
+        let store = create_store().await;
+
+        let rows = [
+            (Height::new(1), arbitrary_legacy_payload()),
+            (Height::new(2), arbitrary_v1_payload(2)),
+        ];
+
+        for (height, payload) in &rows {
+            let cert = CommitCertificate::<ArcContext>::new(
+                *height,
+                Round::new(0),
+                ValueId::new(payload.block_hash()),
+                vec![],
+            );
+            assert_ok!(
+                store
+                    .store_decided_block(cert, payload.clone(), Address::new([0u8; 20]))
+                    .await
+            );
+        }
+
+        for (height, payload) in &rows {
+            let stored = assert_some!(assert_ok!(store.get_payload(*height).await));
+            assert_eq!(&stored, payload);
+        }
+    }
+
+    /// Same mixed read for the undecided-blocks table, whose rows name the payload shape in a
+    /// second head byte.
+    #[tokio::test]
+    async fn undecided_blocks_table_holds_both_variants() {
+        let store = create_store().await;
+
+        let blocks = [
+            consensus_block_at(Height::new(1), arbitrary_legacy_payload()),
+            consensus_block_at(Height::new(2), arbitrary_v1_payload(2)),
+        ];
+
+        for block in &blocks {
+            assert_ok!(store.store_undecided_block(block.clone()).await);
+        }
+
+        for block in &blocks {
+            let stored = assert_ok!(store.get_undecided_blocks(block.height, block.round).await);
+            assert_eq!(stored, vec![block.clone()]);
+        }
+    }
+
+    /// Same mixed read for the invalid-payloads table, where the tag rides inside the
+    /// protobuf's opaque payload field.
+    #[tokio::test]
+    async fn invalid_payloads_table_holds_both_variants() {
+        let store = create_store().await;
+
+        let blocks = [
+            consensus_block_at(Height::new(1), arbitrary_legacy_payload()),
+            consensus_block_at(Height::new(2), arbitrary_v1_payload(2)),
+        ];
+
+        for block in &blocks {
+            // Reads of this table are bounded by the decided height window, so each height
+            // needs a decided block before its invalid payloads can be read back.
+            store_block_at_height(&store, block.height).await;
+            assert_ok!(
+                store
+                    .append_invalid_payload(InvalidPayload::new_from_block(block, "bad payload"))
+                    .await
+            );
+        }
+
+        for block in &blocks {
+            let stored = assert_some!(assert_ok!(
+                store.get_invalid_payloads(Some(block.height)).await
+            ));
+            assert_eq!(stored.payloads.len(), 1);
+            assert_eq!(
+                stored.payloads[0].payload.as_ref(),
+                Some(&block.execution_payload)
+            );
+        }
+    }
+
+    /// A datadir from an earlier release carried through the schema upgrade: its V1 invalid-payloads
+    /// row is migrated to V2, and later appends keep it at V2.
+    ///
+    /// The carried-over entry's payload has no version byte. The migration reads it through the V1
+    /// decode arm (bare execution-payload SSZ), so `parent_hash[0]` is never mistaken for a version
+    /// and the entry survives the reframe.
+    #[tokio::test]
+    async fn schema_upgrade_migrates_invalid_payloads_row_to_v2() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db");
+        let height = Height::new(1);
+        let before_upgrade = invalid_payload_at(height, 0, arbitrary_legacy_payload());
+        let legacy_append = invalid_payload_at(height, 1, arbitrary_legacy_payload());
+        let v1_append = invalid_payload_at(height, 2, arbitrary_v1_payload(height.as_u64()));
+
+        {
+            let store = open_store(&path, DbUpgrade::Skip).await;
+            // The decided block puts the height inside the readable window. Its rows have the
+            // same shape under either schema version, so the encoder writes them faithfully.
+            store_block_at_height(&store, height).await;
+            insert_v1_invalid_payloads_row(&store, &before_upgrade);
+            set_schema_version(&store, SchemaVersion::V1);
+        }
+
+        let store = open_store(&path, DbUpgrade::Perform).await;
+        assert_eq!(schema_version(&store), Some(SchemaVersion::V3));
+        assert_eq!(
+            invalid_payloads_row_version(&store, height),
+            InvalidPayloadsVersion::V2 as u8
+        );
+        let read_back = read_invalid_payloads(&store, height).await;
+        assert_eq!(read_back, vec![before_upgrade.clone()]);
+
+        // The encoder only writes V2, so appends leave the row at V2.
+        assert_ok!(store.append_invalid_payload(legacy_append.clone()).await);
+        let read_back = read_invalid_payloads(&store, height).await;
+        assert_eq!(
+            read_back,
+            vec![before_upgrade.clone(), legacy_append.clone()]
+        );
+        assert_eq!(
+            invalid_payloads_row_version(&store, height),
+            InvalidPayloadsVersion::V2 as u8
+        );
+
+        assert_ok!(store.append_invalid_payload(v1_append.clone()).await);
+        let read_back = read_invalid_payloads(&store, height).await;
+        assert_eq!(read_back, vec![before_upgrade, legacy_append, v1_append]);
+        assert_eq!(
+            invalid_payloads_row_version(&store, height),
+            InvalidPayloadsVersion::V2 as u8
+        );
+    }
+
+    async fn open_store(path: &Path, upgrade: DbUpgrade) -> Store {
+        assert_ok!(Store::open(path, DbMetrics::default(), upgrade, TEST_CACHE_SIZE).await)
+    }
+
+    /// Entries for one height, told apart by round, payload variant and reason.
+    fn invalid_payload_at(height: Height, round: u32, payload: ArcPayload) -> InvalidPayload {
+        InvalidPayload {
+            height,
+            round: Round::new(round),
+            proposer_address: Address::new([1u8; 20]),
+            payload: Some(payload),
+            reason: format!("invalid at round {round}"),
+        }
+    }
+
+    async fn read_invalid_payloads(store: &Store, height: Height) -> Vec<InvalidPayload> {
+        assert_some!(assert_ok!(store.get_invalid_payloads(Some(height)).await)).payloads
+    }
+
+    /// Writes the pre-change row shape, which the current encoder cannot produce: `[V1][proto]`,
+    /// with the nested payload as bare execution-payload SSZ.
+    fn insert_v1_invalid_payloads_row(store: &Store, payload: &InvalidPayload) {
+        let proto = proto::ProtoInvalidPayloads {
+            height: payload.height.as_u64(),
+            payloads: vec![proto::ProtoInvalidPayload {
+                height: payload.height.as_u64(),
+                round: assert_some!(payload.round.as_u32()),
+                proposer_address: Some(assert_ok!(payload.proposer_address.to_proto())),
+                payload: payload
+                    .payload
+                    .as_ref()
+                    .map(|p| Bytes::from(assert_ok!(p.try_as_legacy()).as_ssz_bytes())),
+                reason: payload.reason.clone(),
+            }],
+        };
+
+        let mut row = vec![InvalidPayloadsVersion::V1 as u8];
+        row.extend_from_slice(&proto.encode_to_vec());
+
+        let tx = assert_ok!(store.db.db.begin_write());
+        {
+            let mut table = assert_ok!(tx.open_table(INVALID_PAYLOADS_TABLE));
+            assert_ok!(table.insert(payload.height, row));
+        }
+        assert_ok!(tx.commit());
+    }
+
+    /// The stored row's leading [`InvalidPayloadsVersion`] byte, read straight from the table.
+    fn invalid_payloads_row_version(store: &Store, height: Height) -> u8 {
+        let tx = assert_ok!(store.db.db.begin_read());
+        let table = assert_ok!(tx.open_table(INVALID_PAYLOADS_TABLE));
+        let row = assert_some!(assert_ok!(table.get(&height))).value();
+        assert_some!(row.first().copied())
+    }
+
+    fn set_schema_version(store: &Store, version: SchemaVersion) {
+        let tx = assert_ok!(store.db.db.begin_write());
+        {
+            let mut meta = assert_ok!(tx.open_table(METADATA_TABLE));
+            assert_ok!(meta.insert("schema_version", version));
+        }
+        assert_ok!(tx.commit());
+    }
+
+    fn schema_version(store: &Store) -> Option<SchemaVersion> {
+        let tx = assert_ok!(store.db.db.begin_read());
+        let meta = assert_ok!(tx.open_table(METADATA_TABLE));
+        assert_ok!(meta.get("schema_version")).map(|v| v.value())
+    }
+
+    #[tokio::test]
+    async fn test_telemetry_cursor_absent_by_default() {
+        let store = create_store().await;
+        assert_eq!(store.get_telemetry_cursor().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn test_telemetry_cursor_round_trip_and_clear() {
+        let store = create_store().await;
+
+        store.set_telemetry_cursor(Height::new(42)).await.unwrap();
+        assert_eq!(
+            store.get_telemetry_cursor().await.unwrap(),
+            Some(Height::new(42))
+        );
+
+        store.set_telemetry_cursor(Height::new(99)).await.unwrap();
+        assert_eq!(
+            store.get_telemetry_cursor().await.unwrap(),
+            Some(Height::new(99))
+        );
+
+        store.clear_telemetry_cursor().await.unwrap();
+        assert_eq!(store.get_telemetry_cursor().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn test_telemetry_cursor_survives_reopen() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db");
+
+        let store = Store::open(
+            path.clone(),
+            DbMetrics::default(),
+            DbUpgrade::Skip,
+            TEST_CACHE_SIZE,
+        )
+        .await
+        .unwrap();
+        store.set_telemetry_cursor(Height::new(7)).await.unwrap();
+        drop(store);
+
+        let reopened = Store::open(path, DbMetrics::default(), DbUpgrade::Skip, TEST_CACHE_SIZE)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.get_telemetry_cursor().await.unwrap(),
+            Some(Height::new(7))
+        );
+    }
+
+    /// An outdated database opened with [`DbUpgrade::Skip`] stays at V0 while the node
+    /// writes records that already hold a version byte. The next `Perform` open runs
+    /// the v0 -> v1 step over them, and they must survive unchanged.
+    #[tokio::test]
+    async fn test_records_written_under_skip_survive_a_later_upgrade() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("db");
+
+        // A datadir from before the schema was versioned: its tables exist but it
+        // carries no version, so the next open stamps it V0.
+        {
+            let db = redb::Database::builder().create(&path).unwrap();
+            let tx = db.begin_write().unwrap();
+            let _ = tx.open_table(CERTIFICATES_TABLE).unwrap();
+            let _ = tx.open_table(DECIDED_BLOCKS_TABLE).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let height = Height::new(1);
+        let round = Round::new(0);
+        let proposer = Address::new([7u8; 20]);
+        let payload = arbitrary_legacy_payload();
+        let block_hash = payload.block_hash();
+        let value_id = ValueId::new(block_hash);
+        let certificate = CommitCertificate::<ArcContext>::new(height, round, value_id, vec![]);
+        let block = ConsensusBlock {
+            height,
+            round,
+            valid_round: Round::Nil,
+            proposer,
+            validity: Validity::Valid,
+            execution_payload: payload.clone(),
+            signature: None,
+        };
+        let parts = create_test_proposal_parts(height, round, proposer).await;
+
+        let store = Store::open(
+            path.clone(),
+            DbMetrics::default(),
+            DbUpgrade::Skip,
+            TEST_CACHE_SIZE,
+        )
+        .await
+        .unwrap();
+
+        store
+            .store_decided_block(certificate.clone(), payload.clone(), proposer)
+            .await
+            .unwrap();
+        store.store_undecided_block(block.clone()).await.unwrap();
+        store
+            .store_pending_proposal_parts(parts.clone(), 10, height)
+            .await
+            .unwrap();
+        drop(store);
+
+        {
+            let db = redb::Database::builder().create(&path).unwrap();
+            let coordinator = crate::migrations::MigrationCoordinator::new(db);
+            assert_eq!(
+                coordinator.current_schema_version().unwrap(),
+                Some(crate::versions::SchemaVersion::V0),
+                "the skipped open must leave the v0 -> v1 step for the next open"
+            );
+        }
+
+        let upgraded = Store::open(
+            path.clone(),
+            DbMetrics::default(),
+            DbUpgrade::Perform,
+            TEST_CACHE_SIZE,
+        )
+        .await
+        .expect("an upgrade over already-versioned records must succeed");
+
+        let decided = upgraded
+            .get_decided_block(height)
+            .await
+            .unwrap()
+            .expect("decided block should survive the upgrade");
+        assert_eq!(decided.execution_payload, payload);
+        assert_eq!(decided.certificate.height, certificate.height);
+
+        assert_eq!(
+            upgraded.get_payload(height).await.unwrap(),
+            Some(payload.clone())
+        );
+
+        assert_eq!(
+            upgraded
+                .get_undecided_block(height, round, block_hash)
+                .await
+                .unwrap(),
+            Some(block)
+        );
+
+        let keys = upgraded
+            .get_pending_proposal_parts_keys(height, round)
+            .await
+            .unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(
+            upgraded
+                .get_pending_proposal_parts_row(keys[0])
+                .await
+                .unwrap(),
+            Some(parts)
+        );
+
+        drop(upgraded);
+
+        let db = redb::Database::builder().create(&path).unwrap();
+        let coordinator = crate::migrations::MigrationCoordinator::new(db);
+        assert_eq!(
+            coordinator.current_schema_version().unwrap(),
+            Some(crate::versions::DB_SCHEMA_VERSION),
+        );
     }
 
     #[tokio::test]
@@ -2314,8 +3698,8 @@ mod tests {
 
         let height = Height::new(1);
         let round = Round::new(0);
-        let payload = arbitrary_payload();
-        let block_hash = payload.payload_inner.payload_inner.block_hash;
+        let payload = arbitrary_legacy_payload();
+        let block_hash = payload.block_hash();
         let value_id = ValueId::new(block_hash);
         let cert = CommitCertificate::<ArcContext>::new(height, round, value_id, vec![]);
         let block = ConsensusBlock {
@@ -2350,6 +3734,245 @@ mod tests {
         assert_eq!(retrieved.execution_payload, retrieved_payload);
     }
 
+    /// A height is decided once. Replaying the same decision — a crash between
+    /// the store and the reply, for instance — must not fail.
+    #[tokio::test]
+    async fn store_decided_block_is_idempotent_for_the_same_decision() {
+        let store = create_store().await;
+
+        let height = Height::new(1);
+        let round = Round::new(0);
+        let payload = arbitrary_legacy_payload();
+        let value_id = ValueId::new(payload.block_hash());
+        let cert = CommitCertificate::<ArcContext>::new(height, round, value_id, vec![]);
+        let proposer = Address::new([7u8; 20]);
+
+        store
+            .store_decided_block(cert.clone(), payload.clone(), proposer)
+            .await
+            .unwrap();
+        store
+            .store_decided_block(cert, payload.clone(), proposer)
+            .await
+            .expect("re-storing the same decision is a no-op");
+
+        let retrieved = store.get_decided_block(height).await.unwrap().unwrap();
+        assert_eq!(retrieved.execution_payload, payload);
+    }
+
+    #[tokio::test]
+    async fn store_decided_block_keeps_the_stored_certificate_for_the_same_block_from_another_round(
+    ) {
+        let store = create_store().await;
+
+        let height = Height::new(1);
+        let payload = arbitrary_legacy_payload();
+        let value_id = ValueId::new(payload.block_hash());
+        let proposer = Address::new([7u8; 20]);
+
+        store
+            .store_decided_block(
+                CommitCertificate::<ArcContext>::new(height, Round::new(0), value_id, vec![]),
+                payload.clone(),
+                proposer,
+            )
+            .await
+            .unwrap();
+        store
+            .store_decided_block(
+                CommitCertificate::<ArcContext>::new(height, Round::new(1), value_id, vec![]),
+                payload.clone(),
+                proposer,
+            )
+            .await
+            .expect("the same block from another round is not a conflict");
+
+        let stored = store.get_certificate(Some(height)).await.unwrap().unwrap();
+        assert_eq!(stored.certificate.round, Round::new(0));
+    }
+
+    /// A row carrying an older version tag holds the same block, so replaying
+    /// its decision is still a replay. Those rows are read, never rewritten.
+    #[tokio::test]
+    async fn store_decided_block_is_idempotent_across_payload_row_versions() {
+        let store = create_store().await;
+
+        let height = Height::new(1);
+        let round = Round::new(0);
+        let inner = arbitrary_inner_payload();
+        let payload = ArcPayload::Legacy(inner.clone());
+        let value_id = ValueId::new(payload.block_hash());
+        let cert = CommitCertificate::<ArcContext>::new(height, round, value_id, vec![]);
+        let proposer = Address::new([7u8; 20]);
+
+        store
+            .store_decided_block(cert.clone(), payload.clone(), proposer)
+            .await
+            .unwrap();
+
+        let mut v3_row = vec![ExecutionPayloadVersion::V3 as u8];
+        inner.ssz_append(&mut v3_row);
+        {
+            let tx = store.db.db.begin_write().unwrap();
+            {
+                let mut blocks = tx.open_table(DECIDED_BLOCKS_TABLE).unwrap();
+                blocks.insert(height, v3_row).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        store
+            .store_decided_block(cert, payload.clone(), proposer)
+            .await
+            .expect("re-storing the same decision is a no-op");
+
+        let retrieved = store.get_decided_block(height).await.unwrap().unwrap();
+        assert_eq!(retrieved.execution_payload, payload);
+    }
+
+    /// The second write of a decided height must never win: doing so would
+    /// replace a block the node has already advertised to its peers.
+    #[tokio::test]
+    async fn store_decided_block_refuses_a_different_payload_at_a_decided_height() {
+        let store = create_store().await;
+
+        let height = Height::new(1);
+        let round = Round::new(0);
+        let payload = arbitrary_legacy_payload();
+        let value_id = ValueId::new(payload.block_hash());
+        let cert = CommitCertificate::<ArcContext>::new(height, round, value_id, vec![]);
+
+        store
+            .store_decided_block(cert.clone(), payload.clone(), Address::new([1u8; 20]))
+            .await
+            .unwrap();
+
+        let mut fork_inner = arbitrary_inner_payload();
+        fork_inner.payload_inner.payload_inner.block_hash = B256::repeat_byte(0xFE);
+        let fork = ArcPayload::Legacy(fork_inner);
+        let fork_value_id = ValueId::new(fork.block_hash());
+        let fork_cert = CommitCertificate::<ArcContext>::new(height, round, fork_value_id, vec![]);
+
+        let error = store
+            .store_decided_block(fork_cert, fork, Address::new([2u8; 20]))
+            .await
+            .expect_err("a conflicting decision must be refused");
+
+        assert!(
+            matches!(error, StoreError::ConflictingDecidedBlock { .. }),
+            "got: {error}",
+        );
+
+        let retrieved = store.get_decided_block(height).await.unwrap().unwrap();
+        assert_eq!(
+            retrieved.execution_payload, payload,
+            "the first decision must survive"
+        );
+    }
+
+    /// The signatures `extend_certificate` collects during finalization must
+    /// not be dropped, and `Extended` must not fall back to `Minimal`.
+    #[tokio::test]
+    async fn store_decided_block_does_not_downgrade_an_extended_certificate() {
+        use malachitebft_core_types::{NilOrVal, SignedMessage};
+
+        let store = create_store().await;
+
+        let height = Height::new(1);
+        let round = Round::new(0);
+        let payload = arbitrary_legacy_payload();
+        let value_id = ValueId::new(payload.block_hash());
+        let cert = CommitCertificate::<ArcContext>::new(height, round, value_id, vec![]);
+
+        store
+            .store_decided_block(cert.clone(), payload.clone(), Address::new([1u8; 20]))
+            .await
+            .unwrap();
+
+        let vote = Vote::new_precommit(
+            height,
+            round,
+            NilOrVal::Val(value_id),
+            Address::new([4u8; 20]),
+        );
+        let extended = CommitCertificate::<ArcContext>::new(
+            height,
+            round,
+            value_id,
+            vec![SignedMessage::new(vote, Signature::from_bytes([0xcd; 64]))],
+        );
+        store.extend_certificate(extended).await.unwrap();
+
+        store
+            .store_decided_block(cert, payload, Address::new([1u8; 20]))
+            .await
+            .expect("re-storing the same decision is a no-op");
+
+        let stored = store.get_certificate(Some(height)).await.unwrap().unwrap();
+        assert_eq!(stored.certificate_type, CommitCertificateType::Extended);
+        assert_eq!(stored.certificate.commit_signatures.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn store_decided_block_reports_a_payload_certificate_hash_mismatch() {
+        let store = create_store().await;
+
+        let height = Height::new(1);
+        let payload = arbitrary_legacy_payload();
+        let disagreeing = ValueId::new(BlockHash::repeat_byte(0x99));
+        assert_ne!(payload.block_hash(), disagreeing.block_hash());
+
+        let cert = CommitCertificate::<ArcContext>::new(height, Round::new(0), disagreeing, vec![]);
+
+        assert_err_matches!(
+            store
+                .store_decided_block(cert, payload, Address::new([0u8; 20]))
+                .await,
+            StoreError::BlockHashMismatch(_)
+        );
+
+        // Rejected before any write, so the height stays absent rather than half-written.
+        assert_none!(assert_ok!(store.get_decided_block(height).await));
+    }
+
+    /// A partly restored or corrupt database can hold two rows that disagree. The reader
+    /// reports that rather than panicking on it.
+    #[tokio::test]
+    async fn get_decided_block_reports_a_payload_certificate_hash_mismatch() {
+        let store = create_store().await;
+
+        let height = Height::new(1);
+        let round = Round::new(0);
+        let payload = arbitrary_legacy_payload();
+        let agreeing = ValueId::new(payload.block_hash());
+        assert_ok!(
+            store
+                .store_decided_block(
+                    CommitCertificate::<ArcContext>::new(height, round, agreeing, vec![]),
+                    payload.clone(),
+                    Address::new([0u8; 20]),
+                )
+                .await
+        );
+
+        // Replace the certificate row alone, leaving the payload row as it was.
+        let disagreeing = ValueId::new(BlockHash::repeat_byte(0x99));
+        assert_ne!(payload.block_hash(), disagreeing.block_hash());
+        let tx = assert_ok!(store.db.db.begin_write());
+        assert_ok!(store.db.insert_certificate(
+            &tx,
+            CommitCertificate::<ArcContext>::new(height, round, disagreeing, vec![]),
+            CommitCertificateType::Minimal,
+            None,
+        ));
+        assert_ok!(tx.commit());
+
+        assert_err_matches!(
+            store.get_decided_block(height).await,
+            StoreError::BlockHashMismatch(_)
+        );
+    }
+
     #[tokio::test]
     async fn test_store_extended_certificate() {
         use malachitebft_core_types::{NilOrVal, SignedMessage};
@@ -2358,8 +3981,8 @@ mod tests {
 
         let height = Height::new(1);
         let round = Round::new(0);
-        let payload = arbitrary_payload();
-        let block_hash = payload.payload_inner.payload_inner.block_hash;
+        let payload = arbitrary_legacy_payload();
+        let block_hash = payload.block_hash();
         let value_id = ValueId::new(block_hash);
 
         // Create signed precommits
@@ -2441,6 +4064,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_certificate_distinguishes_undecodable_from_absence() {
+        let store = create_store().await;
+
+        // A present row whose leading version byte (0xff) is not a valid
+        // CommitCertificateVersion, so the stored record fails to decode.
+        {
+            let tx = store.db.db.begin_write().unwrap();
+            {
+                let mut table = tx.open_table(CERTIFICATES_TABLE).unwrap();
+                table.insert(Height::new(3), vec![0xffu8; 4]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        // Present-but-undecodable bytes surface as an error, not absence.
+        let undecodable = store.get_certificate(Some(Height::new(3))).await;
+        assert!(matches!(undecodable, Err(StoreError::Decode(_))));
+
+        // A height that was never stored is absence.
+        let absent = store.get_certificate(Some(Height::new(4))).await.unwrap();
+        assert!(absent.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_get_latest_certificate_reports_undecodable() {
+        let store = create_store().await;
+
+        // The only stored certificate fails to decode.
+        {
+            let tx = store.db.db.begin_write().unwrap();
+            {
+                let mut table = tx.open_table(CERTIFICATES_TABLE).unwrap();
+                table.insert(Height::new(7), vec![0xffu8; 4]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        // The latest-certificate read (height = None) surfaces the error rather than absence.
+        let result = store.get_certificate(None).await;
+        assert!(matches!(result, Err(StoreError::Decode(_))));
+    }
+
+    #[tokio::test]
+    async fn test_get_decided_block_reports_undecodable_certificate() {
+        let store = create_store().await;
+        store_block_at_height(&store, Height::new(5)).await;
+
+        // Overwrite only the certificate row with undecodable bytes; the payload row stays valid.
+        {
+            let tx = store.db.db.begin_write().unwrap();
+            {
+                let mut table = tx.open_table(CERTIFICATES_TABLE).unwrap();
+                table.insert(Height::new(5), vec![0xffu8; 4]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let result = store.get_decided_block(Height::new(5)).await;
+        assert!(matches!(result, Err(StoreError::Decode(_))));
+    }
+
+    #[tokio::test]
     async fn test_get_decided_block_skips_certificate_without_payload() {
         let store = create_store().await;
         let height = Height::new(6);
@@ -2455,7 +4140,10 @@ mod tests {
             tx.commit().unwrap();
         }
 
-        assert!(store.get_certificate(Some(height)).await.unwrap().is_none());
+        assert!(matches!(
+            store.get_certificate(Some(height)).await,
+            Err(StoreError::Decode(_))
+        ));
         assert!(store.get_decided_block(height).await.unwrap().is_none());
     }
 
@@ -2495,6 +4183,7 @@ mod tests {
             address,
             double_votes: vec![double_vote],
             double_proposals: vec![],
+            public_key: None,
         };
 
         let evidence = StoredMisbehaviorEvidence {
@@ -2520,6 +4209,70 @@ mod tests {
         assert_eq!(retrieved.validators[0].address, address);
         assert_eq!(retrieved.validators[0].double_votes.len(), 1);
         assert!(retrieved.validators[0].double_proposals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_store_misbehavior_evidence_preserves_the_signer_key() {
+        use arc_consensus_types::evidence::{
+            DoubleVote, StoredMisbehaviorEvidence, ValidatorEvidence,
+        };
+        use arc_consensus_types::signing::PrivateKey;
+        use malachitebft_core_types::{NilOrVal, SignedMessage};
+
+        let store = create_store().await;
+        let height = Height::new(6);
+        let round = Round::new(0);
+
+        // The encoder/decoder round trip is covered directly in decoder.rs; this
+        // exercises the store write and read that a served response actually uses.
+        let public_key = PrivateKey::from([0x5c; 32]).public_key();
+        let address = Address::from_public_key(&public_key);
+        let signature = Signature::from_bytes([0xcd; 64]);
+
+        store_block_at_height(&store, height).await;
+
+        let vote = |byte: u8| {
+            SignedMessage::new(
+                Vote::new_precommit(
+                    height,
+                    round,
+                    NilOrVal::Val(ValueId::new(BlockHash::repeat_byte(byte))),
+                    address,
+                ),
+                signature,
+            )
+        };
+
+        let evidence = StoredMisbehaviorEvidence {
+            height,
+            validators: vec![ValidatorEvidence {
+                address,
+                double_votes: vec![DoubleVote {
+                    first: vote(0x11),
+                    second: vote(0x22),
+                }],
+                double_proposals: vec![],
+                public_key: Some(public_key),
+            }],
+        };
+
+        store
+            .store_misbehavior_evidence(evidence.clone())
+            .await
+            .unwrap();
+
+        let retrieved = store
+            .get_misbehavior_evidence(Some(height))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(retrieved, evidence);
+        assert_eq!(retrieved.validators[0].public_key, Some(public_key));
+        assert!(
+            retrieved.validators[0].is_verifiable(),
+            "a key read back from the store must still derive the reported address"
+        );
     }
 
     #[tokio::test]
@@ -2549,7 +4302,7 @@ mod tests {
             valid_round: Round::Nil,
             proposer: Address::new([0u8; 20]),
             validity: Validity::Valid,
-            execution_payload: arbitrary_payload(),
+            execution_payload: arbitrary_legacy_payload(),
             signature: None,
         };
 
@@ -2565,13 +4318,173 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_undecided_block_returns_none_when_the_key_is_absent() {
+        let store = create_store().await;
+
+        let retrieved = store
+            .get_undecided_block(Height::new(2), Round::new(1), BlockHash::repeat_byte(0x11))
+            .await
+            .expect("a missing row is not a read failure");
+
+        assert!(retrieved.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_get_undecided_block_by_height_and_block_hash_matches_across_rounds() {
+        let store = create_store().await;
+
+        let height = Height::new(2);
+        let cases = [
+            (Round::new(0), 0x11u8),
+            (Round::new(1), 0x22u8),
+            (Round::new(2), 0x33u8),
+        ];
+
+        let mut blocks = Vec::new();
+        for (round, seed) in cases {
+            let mut inner = arbitrary_inner_payload();
+            inner.payload_inner.payload_inner.block_hash = BlockHash::repeat_byte(seed);
+            let payload = ArcPayload::Legacy(inner);
+            let block = ConsensusBlock {
+                height,
+                round,
+                valid_round: Round::Nil,
+                proposer: Address::new([seed; 20]),
+                validity: Validity::Valid,
+                execution_payload: payload,
+                signature: None,
+            };
+            store.store_undecided_block(block.clone()).await.unwrap();
+            blocks.push(block);
+        }
+
+        // Every block at the height is retrievable by its hash, whatever its round.
+        for block in &blocks {
+            let retrieved = store
+                .get_undecided_block_by_height_and_block_hash(
+                    height,
+                    block.self_reported_block_hash(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(retrieved.as_ref(), Some(block));
+        }
+
+        // An unknown hash at a populated height returns None.
+        let unknown = store
+            .get_undecided_block_by_height_and_block_hash(height, BlockHash::repeat_byte(0xff))
+            .await
+            .unwrap();
+        assert!(unknown.is_none());
+
+        // A hash present at another height is not returned for this one.
+        let other_height = store
+            .get_undecided_block_by_height_and_block_hash(
+                Height::new(3),
+                blocks[0].self_reported_block_hash(),
+            )
+            .await
+            .unwrap();
+        assert!(other_height.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_get_undecided_block_hashes_lists_one_round() {
+        let store = create_store().await;
+
+        let height = Height::new(2);
+        let round = Round::new(1);
+        let cases = [
+            (height, round, 0x22u8),
+            (height, round, 0x11u8),
+            (height, Round::new(0), 0x33u8),
+            (height, Round::new(2), 0x44u8),
+            (Height::new(1), round, 0x55u8),
+            (Height::new(3), round, 0x66u8),
+        ];
+        for (height, round, seed) in cases {
+            let mut inner = arbitrary_inner_payload();
+            inner.payload_inner.payload_inner.block_hash = BlockHash::repeat_byte(seed);
+            let payload = ArcPayload::Legacy(inner);
+            let block = ConsensusBlock {
+                height,
+                round,
+                valid_round: Round::Nil,
+                proposer: Address::new([seed; 20]),
+                validity: Validity::Valid,
+                execution_payload: payload,
+                signature: None,
+            };
+            store.store_undecided_block(block).await.unwrap();
+        }
+
+        let hashes = store
+            .get_undecided_block_hashes(height, round)
+            .await
+            .unwrap();
+        assert_eq!(
+            hashes,
+            vec![BlockHash::repeat_byte(0x11), BlockHash::repeat_byte(0x22)],
+            "only the requested round, in key order"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_undecided_block_keys_lists_every_round_of_one_height() {
+        let store = create_store().await;
+
+        let height = Height::new(2);
+        let cases = [
+            (height, Round::new(1), 0x22u8),
+            (height, Round::new(1), 0x11u8),
+            (height, Round::new(0), 0x33u8),
+            (height, Round::new(5), 0x44u8),
+            (Height::new(1), Round::new(1), 0x55u8),
+            (Height::new(3), Round::new(0), 0x66u8),
+        ];
+        for (height, round, seed) in cases {
+            let mut inner = arbitrary_inner_payload();
+            inner.payload_inner.payload_inner.block_hash = BlockHash::repeat_byte(seed);
+            let payload = ArcPayload::Legacy(inner);
+            let block = ConsensusBlock {
+                height,
+                round,
+                valid_round: Round::Nil,
+                proposer: Address::new([seed; 20]),
+                validity: Validity::Valid,
+                execution_payload: payload,
+                signature: None,
+            };
+            store.store_undecided_block(block).await.unwrap();
+        }
+
+        let keys = store.get_undecided_block_keys(height).await.unwrap();
+        assert_eq!(
+            keys,
+            vec![
+                (Round::new(0), BlockHash::repeat_byte(0x33)),
+                (Round::new(1), BlockHash::repeat_byte(0x11)),
+                (Round::new(1), BlockHash::repeat_byte(0x22)),
+                (Round::new(5), BlockHash::repeat_byte(0x44)),
+            ],
+            "every round of the requested height, in key order"
+        );
+        assert!(store
+            .get_undecided_block_keys(Height::new(4))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn test_get_valid_undecided_block_by_height_and_block_hash_skips_invalid_match() {
         let store = create_store().await;
 
         let height = Height::new(2);
         let block_hash = BlockHash::repeat_byte(0x11);
-        let mut payload = arbitrary_payload();
-        payload.payload_inner.payload_inner.block_hash = block_hash;
+        let mut inner = arbitrary_inner_payload();
+        inner.payload_inner.payload_inner.block_hash = block_hash;
+        let payload = ArcPayload::Legacy(inner);
 
         let invalid_block = ConsensusBlock {
             height,
@@ -2579,7 +4492,7 @@ mod tests {
             valid_round: Round::Nil,
             proposer: Address::new([0x11; 20]),
             validity: Validity::Invalid,
-            execution_payload: payload.clone(),
+            execution_payload: payload,
             signature: None,
         };
         store
@@ -2677,17 +4590,66 @@ mod tests {
         assert!(inserted_a);
         assert!(inserted_b);
 
-        let pending = store
-            .get_pending_proposal_parts(height, round)
-            .await
-            .unwrap();
+        let pending = load_pending_parts(&store, height, round).await;
 
         let mut proposers = pending
             .iter()
-            .map(|row| row.parts.proposer().into_inner())
+            .map(|parts| parts.proposer().into_inner())
             .collect::<Vec<_>>();
         proposers.sort_unstable();
         assert_eq!(proposers, vec![[1u8; 20], [2u8; 20]]);
+    }
+
+    #[tokio::test]
+    async fn test_pending_parts_keys_list_one_round_and_rows_load_by_key() {
+        let store = create_store().await;
+        let height = Height::new(5);
+        let round = Round::new(1);
+
+        let wanted = [
+            create_test_proposal_parts(height, round, Address::new([1u8; 20])).await,
+            create_test_proposal_parts(height, round, Address::new([2u8; 20])).await,
+        ];
+        let neighbours = [
+            create_test_proposal_parts(height, Round::new(0), Address::new([3u8; 20])).await,
+            create_test_proposal_parts(height, Round::new(2), Address::new([4u8; 20])).await,
+            create_test_proposal_parts(Height::new(4), round, Address::new([5u8; 20])).await,
+            create_test_proposal_parts(Height::new(6), round, Address::new([6u8; 20])).await,
+        ];
+        for parts in wanted.iter().chain(&neighbours) {
+            assert!(store
+                .store_pending_proposal_parts(parts.clone(), 100, Height::new(1))
+                .await
+                .unwrap());
+        }
+
+        let keys = store
+            .get_pending_proposal_parts_keys(height, round)
+            .await
+            .unwrap();
+        let mut expected_keys = wanted.iter().map(|p| p.pending_key()).collect::<Vec<_>>();
+        expected_keys.sort_unstable();
+        assert_eq!(
+            keys, expected_keys,
+            "only the requested round, in key order"
+        );
+
+        for key in &keys {
+            let parts = store
+                .get_pending_proposal_parts_row(*key)
+                .await
+                .unwrap()
+                .expect("listed row must load");
+            assert_eq!(parts.pending_key(), *key);
+            assert!(wanted.contains(&parts));
+        }
+
+        store.remove_pending_proposal_parts(keys[0]).await.unwrap();
+        assert_eq!(
+            store.get_pending_proposal_parts_row(keys[0]).await.unwrap(),
+            None,
+            "a removed row must read as absent"
+        );
     }
 
     /// Two encodings of one stream differing only in `pol_round` decode to the same
@@ -2736,7 +4698,7 @@ mod tests {
             .unwrap();
 
         let pending = store
-            .get_pending_proposal_parts(height, round)
+            .get_pending_proposal_parts_keys(height, round)
             .await
             .unwrap();
 
@@ -2785,25 +4747,23 @@ mod tests {
             .unwrap();
         assert!(removed.is_empty());
 
-        let replayed = store
-            .get_pending_proposal_parts(legacy_height, round)
+        let keys = store
+            .get_pending_proposal_parts_keys(legacy_height, round)
             .await
             .unwrap();
+        let replayed = load_pending_parts(&store, legacy_height, round).await;
         assert_eq!(replayed.len(), 2);
         assert!(replayed
             .iter()
-            .all(|row| row.parts.init().pol_round == Round::Nil));
+            .all(|parts| parts.init().pol_round == Round::Nil));
 
-        // The decoded parts of both rows now hash to one key, so only the retained key
+        // The decoded parts of both rows now hash to one key, so only the listed key
         // tells the two rows apart.
-        assert_eq!(
-            replayed[0].parts.pending_key(),
-            replayed[1].parts.pending_key()
-        );
-        assert_ne!(replayed[0].key, replayed[1].key);
+        assert_eq!(replayed[0].pending_key(), replayed[1].pending_key());
+        assert_ne!(keys[0], keys[1]);
 
-        for row in replayed {
-            store.remove_pending_proposal_parts(row.key).await.unwrap();
+        for key in keys {
+            store.remove_pending_proposal_parts(key).await.unwrap();
         }
 
         assert_eq!(store.get_pending_proposal_parts_count().await.unwrap(), 0);
@@ -2840,12 +4800,9 @@ mod tests {
         assert!(inserted_first);
         assert!(inserted_second);
 
-        let pending = store
-            .get_pending_proposal_parts(height, round)
-            .await
-            .unwrap();
+        let pending = load_pending_parts(&store, height, round).await;
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].parts.proposer(), proposer);
+        assert_eq!(pending[0].proposer(), proposer);
     }
 
     #[tokio::test]
@@ -2876,14 +4833,11 @@ mod tests {
             .await
             .unwrap());
 
-        let pending = store
-            .get_pending_proposal_parts(height, round)
-            .await
-            .unwrap();
+        let pending = load_pending_parts(&store, height, round).await;
 
         let mut signatures = pending
             .iter()
-            .map(|row| row.parts.fin().signature.to_bytes())
+            .map(|parts| parts.fin().signature.to_bytes())
             .collect::<Vec<_>>();
         signatures.sort_unstable();
         assert_eq!(signatures, vec![[1u8; 64], [2u8; 64]]);
@@ -2914,13 +4868,10 @@ mod tests {
             "table is full, the variant must be declined"
         );
 
-        let pending = store
-            .get_pending_proposal_parts(height, round)
-            .await
-            .unwrap();
+        let pending = load_pending_parts(&store, height, round).await;
         assert_eq!(pending.len(), 1);
         assert_eq!(
-            pending[0].parts.proposer(),
+            pending[0].proposer(),
             first_proposer,
             "the entry already held must survive"
         );
@@ -3487,8 +5438,8 @@ mod tests {
 
     async fn store_block_at_height(store: &Store, height: Height) {
         let round = Round::new(0);
-        let payload = arbitrary_payload();
-        let block_hash = payload.payload_inner.payload_inner.block_hash;
+        let payload = arbitrary_legacy_payload();
+        let block_hash = payload.block_hash();
         let value_id = ValueId::new(block_hash);
         let cert = CommitCertificate::<ArcContext>::new(height, round, value_id, vec![]);
         let block = ConsensusBlock {
@@ -3529,6 +5480,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_history_min_height_is_absent_on_empty_store() {
+        let store = create_store().await;
+
+        assert_eq!(store.history_min_height().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn test_history_min_height_defaults_to_first_certificate() {
+        let store = create_store().await;
+        store_blocks_at_heights(&store, &[10, 11, 12]).await;
+
+        assert_eq!(
+            store.history_min_height().await.unwrap(),
+            Some(Height::new(10))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_history_min_height_uses_pipeline_sync_floor() {
+        let store = create_store().await;
+        store_blocks_at_heights(&store, &[10, 11, 50, 51, 52]).await;
+        store
+            .advance_history_min_height(Height::new(50))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.history_min_height().await.unwrap(),
+            Some(Height::new(50))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_history_min_height_only_advances() {
+        let store = create_store().await;
+        store
+            .advance_history_min_height(Height::new(50))
+            .await
+            .unwrap();
+        store
+            .advance_history_min_height(Height::new(40))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.history_min_height().await.unwrap(),
+            Some(Height::new(50))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_history_min_height_holds_when_pruning_empties_certificates() {
+        let store = create_store().await;
+        store_blocks_at_heights(&store, &[10, 11, 12]).await;
+
+        store.prune_historical_certs(Height::new(20)).await.unwrap();
+
+        assert_eq!(store.min_height().await.unwrap(), None);
+        assert_eq!(
+            store.history_min_height().await.unwrap(),
+            Some(Height::new(20))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_history_min_height_follows_partially_pruned_certificates() {
+        let store = create_store().await;
+        let limit = Db::PRUNE_BATCH_LIMIT as u64;
+        let retain_height = limit + 50; // more than the limit
+        store_blocks_at_heights(&store, &(1..=(retain_height + 2)).collect::<Vec<_>>()).await;
+
+        // A single batch caps out below retain_height, leaving certificates in between.
+        store
+            .prune_historical_certs(Height::new(retain_height))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.history_min_height().await.unwrap(),
+            Some(Height::new(limit + 1))
+        );
+    }
+
+    #[tokio::test]
     async fn test_max_decided_value_height() {
         let store = create_store().await;
 
@@ -3549,7 +5584,7 @@ mod tests {
 
         // Create undecided blocks at height 2 for rounds 1 and 2
         let height = Height::new(2);
-        let payload = arbitrary_payload();
+        let payload = arbitrary_legacy_payload();
         for r in 1..=2 {
             let round = Round::new(r as u32);
             let block = ConsensusBlock {
@@ -3591,7 +5626,7 @@ mod tests {
 
             // Check pending parts exist
             let pending_parts = store
-                .get_pending_proposal_parts(height, round)
+                .get_pending_proposal_parts_keys(height, round)
                 .await
                 .unwrap();
             assert!(
@@ -3626,7 +5661,7 @@ mod tests {
         // Check pending parts are kept
         for r in 1..=2 {
             let pending_parts = store
-                .get_pending_proposal_parts(Height::new(3), Round::new(r as u32))
+                .get_pending_proposal_parts_keys(Height::new(3), Round::new(r as u32))
                 .await
                 .unwrap();
             assert!(
@@ -3706,7 +5741,7 @@ mod tests {
 
         // Verify that the rejected proposal is not in the table
         let parts_at_reject = store
-            .get_pending_proposal_parts(height_reject, round_reject)
+            .get_pending_proposal_parts_keys(height_reject, round_reject)
             .await
             .unwrap();
         assert_eq!(
@@ -3722,7 +5757,7 @@ mod tests {
             let height = Height::new(*h);
             let round = Round::new(*r);
             let parts = store
-                .get_pending_proposal_parts(height, round)
+                .get_pending_proposal_parts_keys(height, round)
                 .await
                 .unwrap();
             assert_eq!(
@@ -3833,7 +5868,7 @@ mod tests {
             let height = Height::new(*h);
             let round = Round::new(*r);
             let parts = store
-                .get_pending_proposal_parts(height, round)
+                .get_pending_proposal_parts_keys(height, round)
                 .await
                 .unwrap();
             assert_eq!(
@@ -3851,7 +5886,7 @@ mod tests {
                 let height = Height::new(*h);
                 let round = Round::new(*r);
                 let parts = store
-                    .get_pending_proposal_parts(height, round)
+                    .get_pending_proposal_parts_keys(height, round)
                     .await
                     .unwrap();
                 assert_eq!(
@@ -4099,6 +6134,700 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Certificates at 1-3 and 50-52 with the floor at 50: the shape a node has
+    /// after pipeline sync skipped 4-49 and never backfilled them.
+    async fn create_store_with_history_gap() -> Store {
+        let store = create_store().await;
+        store_blocks_at_heights(&store, &[1, 2, 3, 50, 51, 52]).await;
+        store
+            .advance_history_min_height(Height::new(50))
+            .await
+            .unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn test_get_certificate_range_across_history_gap_is_below_history_floor() {
+        let store = create_store_with_history_gap().await;
+
+        let result = store
+            .get_certificate_range(Height::new(48), 4, usize::MAX)
+            .await
+            .map(unpaged)
+            .unwrap();
+
+        let Some(RangeQueryResult::Unavailable {
+            reason,
+            failed_heights,
+        }) = result
+        else {
+            panic!("expected unavailable range");
+        };
+        assert_eq!(reason, RangeFailureReason::BelowHistoryFloor);
+        assert_eq!(failed_heights, vec![Height::new(48), Height::new(49)]);
+    }
+
+    #[tokio::test]
+    async fn test_get_certificate_range_below_floor_is_not_internal() {
+        let store = create_store_with_history_gap().await;
+
+        // Heights 1-3 hold certificates but sit below the floor, so they read as
+        // withheld history rather than as a missing-row invariant violation.
+        let result = store
+            .get_certificate_range(Height::new(1), 3, usize::MAX)
+            .await
+            .map(unpaged)
+            .unwrap();
+
+        let Some(RangeQueryResult::Unavailable {
+            reason,
+            failed_heights,
+        }) = result
+        else {
+            panic!("expected unavailable range");
+        };
+        assert_eq!(reason, RangeFailureReason::BelowHistoryFloor);
+        assert_eq!(
+            failed_heights,
+            vec![Height::new(1), Height::new(2), Height::new(3)]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_certificate_range_at_floor_is_complete() {
+        let store = create_store_with_history_gap().await;
+
+        let result = store
+            .get_certificate_range(Height::new(50), 3, usize::MAX)
+            .await
+            .map(unpaged)
+            .unwrap();
+
+        let Some(RangeQueryResult::Complete(certs)) = result else {
+            panic!("expected complete range");
+        };
+        let heights: Vec<u64> = certs
+            .iter()
+            .map(|c| c.certificate.height.as_u64())
+            .collect();
+        assert_eq!(heights, vec![50, 51, 52]);
+    }
+
+    #[tokio::test]
+    async fn test_get_certificate_range_distinguishes_pruned_from_history_floor() {
+        let store = create_store().await;
+        store_blocks_at_heights(&store, &(1..=10).collect::<Vec<_>>()).await;
+        store.prune_historical_certs(Height::new(5)).await.unwrap();
+
+        // Pruning removes 1-4 and raises the floor to 5, so heights below the first
+        // remaining row report the record as gone rather than as withheld.
+        let result = store
+            .get_certificate_range(Height::new(3), 4, usize::MAX)
+            .await
+            .map(unpaged)
+            .unwrap();
+
+        let Some(RangeQueryResult::Unavailable {
+            reason,
+            failed_heights,
+        }) = result
+        else {
+            panic!("expected unavailable range");
+        };
+        assert_eq!(reason, RangeFailureReason::Pruned);
+        assert_eq!(failed_heights, vec![Height::new(3), Height::new(4)]);
+    }
+
+    #[tokio::test]
+    async fn test_get_misbehavior_evidence_range_across_history_gap_does_not_synthesize() {
+        let store = create_store_with_history_gap().await;
+
+        // Absent rows are normally synthesized as empty evidence. Inside the gap that
+        // would assert the node observed no misbehavior at heights it never held.
+        let result = store
+            .get_misbehavior_evidence_range(Height::new(48), 4, usize::MAX)
+            .await
+            .map(unpaged)
+            .unwrap();
+
+        let Some(RangeQueryResult::Unavailable {
+            reason,
+            failed_heights,
+        }) = result
+        else {
+            panic!("expected unavailable range");
+        };
+        assert_eq!(reason, RangeFailureReason::BelowHistoryFloor);
+        assert_eq!(failed_heights, vec![Height::new(48), Height::new(49)]);
+    }
+
+    #[tokio::test]
+    async fn test_get_invalid_payloads_range_across_history_gap_does_not_synthesize() {
+        let store = create_store_with_history_gap().await;
+
+        let page = store
+            .get_invalid_payloads_range(Height::new(48), 4, usize::MAX)
+            .await
+            .unwrap();
+
+        let Some(HeightRangePage {
+            result:
+                RangeQueryResult::Unavailable {
+                    reason,
+                    failed_heights,
+                },
+            next,
+        }) = page
+        else {
+            panic!("expected unavailable range");
+        };
+        assert_eq!(reason, RangeFailureReason::BelowHistoryFloor);
+        assert_eq!(failed_heights, vec![Height::new(48), Height::new(49)]);
+        assert!(next.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_get_certificate_range_reports_lowest_class_when_floor_exceeds_head() {
+        let store = create_store().await;
+        store_blocks_at_heights(&store, &[1, 2, 3]).await;
+        // Pipeline sync raises the floor before the first new height is decided.
+        store
+            .advance_history_min_height(Height::new(50))
+            .await
+            .unwrap();
+
+        let result = store
+            .get_certificate_range(Height::new(1), 5, usize::MAX)
+            .await
+            .map(unpaged)
+            .unwrap();
+
+        let Some(RangeQueryResult::Unavailable {
+            reason,
+            failed_heights,
+        }) = result
+        else {
+            panic!("expected unavailable range");
+        };
+        assert_eq!(reason, RangeFailureReason::BelowHistoryFloor);
+        assert_eq!(
+            failed_heights,
+            vec![
+                Height::new(1),
+                Height::new(2),
+                Height::new(3),
+                Height::new(4),
+                Height::new(5),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_certificate_below_history_floor_reads_as_absent() {
+        let store = create_store_with_history_gap().await;
+
+        assert!(store
+            .get_certificate(Some(Height::new(2)))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_certificate(Some(Height::new(50)))
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn test_get_latest_certificate_is_served_when_tip_is_at_or_above_floor() {
+        let store = create_store_with_history_gap().await;
+
+        let latest = store.get_certificate(None).await.unwrap().unwrap();
+
+        assert_eq!(latest.certificate.height, Height::new(52));
+    }
+
+    /// The tip resolved for a `None` query is gated like an explicit height, so the two
+    /// forms of the endpoint cannot disagree while the floor sits above the tip.
+    #[tokio::test]
+    async fn test_get_latest_certificate_is_withheld_when_floor_exceeds_tip() {
+        let store = create_store().await;
+        store_blocks_at_heights(&store, &[1, 2, 3]).await;
+        store
+            .advance_history_min_height(Height::new(50))
+            .await
+            .unwrap();
+
+        assert!(store.get_certificate(None).await.unwrap().is_none());
+        assert!(store
+            .get_certificate(Some(Height::new(3)))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn highest_stored_height_is_none_on_an_empty_database() {
+        let dir = tempdir().unwrap();
+        let db = redb::Database::builder()
+            .create(dir.path().join("store.db"))
+            .unwrap();
+
+        assert_eq!(highest_stored_height(&db).unwrap(), None);
+    }
+
+    #[test]
+    fn highest_stored_height_skips_tables_that_were_never_created() {
+        let dir = tempdir().unwrap();
+        let db = redb::Database::builder()
+            .create(dir.path().join("store.db"))
+            .unwrap();
+        let tx = db.begin_write().unwrap();
+        {
+            let mut certificates = tx.open_table(CERTIFICATES_TABLE).unwrap();
+            certificates.insert(Height::new(2), vec![2]).unwrap();
+            let mut undecided = tx.open_table(UNDECIDED_BLOCKS_TABLE).unwrap();
+            undecided
+                .insert((Height::new(4), Round::Nil, BlockHash::ZERO), vec![4])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+
+        assert_eq!(highest_stored_height(&db).unwrap(), Some(Height::new(4)));
+    }
+
+    #[tokio::test]
+    async fn rollback_removes_rows_above_the_certificate_tip() {
+        let store = create_store().await;
+        store_block_at_height(&store, Height::new(5)).await;
+
+        let future = ConsensusBlock {
+            height: Height::new(20),
+            round: Round::new(1),
+            valid_round: Round::Nil,
+            proposer: Address::new([1; 20]),
+            validity: Validity::Valid,
+            execution_payload: arbitrary_legacy_payload(),
+            signature: None,
+        };
+        store.store_undecided_block(future).await.unwrap();
+
+        rollback_to_height(&store.db.db, Height::new(5), false).unwrap();
+
+        let remaining = store
+            .get_undecided_blocks(Height::new(20), Round::new(1))
+            .await
+            .unwrap();
+        assert!(remaining.is_empty());
+        assert!(store
+            .get_certificate(Some(Height::new(5)))
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    /// Heights 1-7, target 2, and a batch of 2. The last window is height 3 alone,
+    /// so it stops at `target + 1` and leaves 1-2 in place.
+    #[tokio::test]
+    async fn rollback_last_window_clamps_at_the_height_above_the_target() {
+        let store = create_store().await;
+        store_blocks_at_heights(&store, &[1, 2, 3, 4, 5, 6, 7]).await;
+        let mut batches = 0u32;
+
+        let report = rollback_to_height_inner(&store.db.db, Height::new(2), 2, false, || {
+            batches = batches.saturating_add(1);
+            true
+        })
+        .unwrap();
+
+        assert_eq!(batches, 3);
+        assert_eq!(report.certificates, 5);
+        assert_eq!(store.max_height().await.unwrap(), Some(Height::new(2)));
+        assert!(store
+            .get_certificate(Some(Height::new(1)))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get_certificate(Some(Height::new(2)))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get_certificate(Some(Height::new(3)))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn rollback_clears_rows_above_the_target_across_a_history_gap() {
+        let store = create_store().await;
+        let mut heights = vec![1, 2, 3];
+        heights.extend(50..=69);
+        store_blocks_at_heights(&store, &heights).await;
+        store
+            .advance_history_min_height(Height::new(50))
+            .await
+            .unwrap();
+
+        let undecided = ConsensusBlock {
+            height: Height::new(80),
+            round: Round::new(1),
+            valid_round: Round::Nil,
+            proposer: Address::new([1; 20]),
+            validity: Validity::Valid,
+            execution_payload: arbitrary_legacy_payload(),
+            signature: None,
+        };
+        store.store_undecided_block(undecided).await.unwrap();
+
+        let report = rollback_to_height(&store.db.db, Height::new(30), false).unwrap();
+
+        assert_eq!(report.certificates, 20);
+        assert_eq!(report.undecided_blocks, 1);
+        assert_eq!(store.max_height().await.unwrap(), Some(Height::new(3)));
+        assert!(store
+            .get_undecided_blocks(Height::new(80), Round::new(1))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.history_min_height().await.unwrap(),
+            Some(Height::new(31))
+        );
+    }
+
+    #[test]
+    fn rollback_leaves_missing_tables_missing() {
+        let dir = tempdir().unwrap();
+        let db = redb::Database::builder()
+            .create(dir.path().join("store.db"))
+            .unwrap();
+        {
+            let tx = db.begin_write().unwrap();
+            {
+                let mut certificates = tx.open_table(CERTIFICATES_TABLE).unwrap();
+                certificates.insert(Height::new(1), vec![1]).unwrap();
+                certificates.insert(Height::new(3), vec![3]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let report = rollback_to_height(&db, Height::new(1), false).unwrap();
+        assert_eq!(report.certificates, 1);
+        assert_eq!(report.decided_blocks, 0);
+
+        let tx = db.begin_read().unwrap();
+        assert!(matches!(
+            tx.open_table(DECIDED_BLOCKS_TABLE),
+            Err(redb::TableError::TableDoesNotExist(_))
+        ));
+        assert!(matches!(
+            tx.open_table(UNDECIDED_BLOCKS_TABLE),
+            Err(redb::TableError::TableDoesNotExist(_))
+        ));
+        let certificates = tx.open_table(CERTIFICATES_TABLE).unwrap();
+        assert_eq!(
+            certificates
+                .last()
+                .unwrap()
+                .map(|(height, _)| height.value()),
+            Some(Height::new(1))
+        );
+    }
+
+    /// Each table holds a different number of rows above the target, in report-field order.
+    #[test]
+    fn rollback_report_counts_each_table_on_its_own() {
+        let dir = tempdir().unwrap();
+        let db = redb::Database::builder()
+            .create(dir.path().join("store.db"))
+            .unwrap();
+        let target = Height::new(1);
+        {
+            let tx = db.begin_write().unwrap();
+            {
+                let mut certificates = tx.open_table(CERTIFICATES_TABLE).unwrap();
+                let mut decided = tx.open_table(DECIDED_BLOCKS_TABLE).unwrap();
+                let mut invalid = tx.open_table(INVALID_PAYLOADS_TABLE).unwrap();
+                let mut misbehavior = tx.open_table(MISBEHAVIOR_EVIDENCE_TABLE).unwrap();
+                let mut proposal_monitor = tx.open_table(PROPOSAL_MONITOR_DATA_TABLE).unwrap();
+                let mut undecided = tx.open_table(UNDECIDED_BLOCKS_TABLE).unwrap();
+                let mut pending = tx.open_table(PENDING_PROPOSAL_PARTS_TABLE).unwrap();
+
+                certificates.insert(target, vec![0]).unwrap();
+                for offset in 1..=1 {
+                    certificates
+                        .insert(Height::new(target.as_u64() + offset), vec![1])
+                        .unwrap();
+                }
+                for offset in 1..=2 {
+                    decided
+                        .insert(Height::new(target.as_u64() + offset), vec![2])
+                        .unwrap();
+                }
+                for offset in 1..=3 {
+                    invalid
+                        .insert(Height::new(target.as_u64() + offset), vec![3])
+                        .unwrap();
+                }
+                for offset in 1..=4 {
+                    misbehavior
+                        .insert(Height::new(target.as_u64() + offset), vec![4])
+                        .unwrap();
+                }
+                for offset in 1..=5 {
+                    proposal_monitor
+                        .insert(Height::new(target.as_u64() + offset), vec![5])
+                        .unwrap();
+                }
+                for offset in 1..=6 {
+                    undecided
+                        .insert(
+                            (
+                                Height::new(target.as_u64() + offset),
+                                Round::Nil,
+                                BlockHash::ZERO,
+                            ),
+                            vec![6],
+                        )
+                        .unwrap();
+                }
+                for offset in 1..=7 {
+                    pending
+                        .insert(
+                            (
+                                Height::new(target.as_u64() + offset),
+                                Round::Nil,
+                                BlockHash::ZERO,
+                            ),
+                            vec![7],
+                        )
+                        .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        let report = rollback_to_height(&db, target, false).unwrap();
+        assert_eq!(report.certificates, 1);
+        assert_eq!(report.decided_blocks, 2);
+        assert_eq!(report.invalid_payloads, 3);
+        assert_eq!(report.misbehavior_evidence, 4);
+        assert_eq!(report.proposal_monitor_data, 5);
+        assert_eq!(report.undecided_blocks, 6);
+        assert_eq!(report.pending_proposal_parts, 7);
+
+        let tx = db.begin_read().unwrap();
+        let certificates = tx.open_table(CERTIFICATES_TABLE).unwrap();
+        assert_eq!(
+            certificates
+                .last()
+                .unwrap()
+                .map(|(height, _)| height.value()),
+            Some(target)
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_commits_each_height_batch_before_lowering_the_floor() {
+        let store = create_store_with_history_gap().await;
+        // One height per batch: 52 is removed and the floor stays at 50.
+        let mut batches = 0u32;
+        rollback_to_height_inner(&store.db.db, Height::new(30), 1, false, || {
+            batches = batches.saturating_add(1);
+            false
+        })
+        .unwrap();
+        assert_eq!(batches, 1);
+        assert!(store
+            .get_certificate(Some(Height::new(52)))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_certificate(Some(Height::new(51)))
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            store.history_min_height().await.unwrap(),
+            Some(Height::new(50))
+        );
+
+        rollback_to_height(&store.db.db, Height::new(30), false).unwrap();
+        assert_eq!(store.max_height().await.unwrap(), Some(Height::new(3)));
+        assert_eq!(
+            store.history_min_height().await.unwrap(),
+            Some(Height::new(31))
+        );
+
+        // Heights 50..=52 sit above the target, then a gap. One height per batch
+        // stops after those three, rather than once per height down to 31.
+        let gapped = create_store_with_history_gap().await;
+        let mut gapped_batches = 0u32;
+        rollback_to_height_inner(&gapped.db.db, Height::new(30), 1, false, || {
+            gapped_batches = gapped_batches.saturating_add(1);
+            true
+        })
+        .unwrap();
+        assert_eq!(gapped_batches, 3);
+        assert_eq!(gapped.max_height().await.unwrap(), Some(Height::new(3)));
+        assert_eq!(
+            gapped.history_min_height().await.unwrap(),
+            Some(Height::new(31))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rollback_below_the_floor_lowers_it_to_just_above_the_target() {
+        let store = create_store_with_history_gap().await;
+
+        // Removes the post-sync range, leaving only the rows below the gap.
+        rollback_to_height(&store.db.db, Height::new(30), false).unwrap();
+
+        // Just above the target, not down to the surviving tip of 3: the rows below stay
+        // withheld, and the node resumes serving at 31 instead of the old floor of 50.
+        assert_eq!(
+            store.history_min_height().await.unwrap(),
+            Some(Height::new(31))
+        );
+
+        // The surviving rows stay withheld, which is what the lowered floor does not change.
+        assert!(store
+            .get_certificate(Some(Height::new(2)))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            store
+                .get_certificate_range(Height::new(1), 3, usize::MAX)
+                .await
+                .map(unpaged)
+                .unwrap(),
+            Some(RangeQueryResult::Unavailable {
+                reason: RangeFailureReason::BelowHistoryFloor,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_rollback_above_the_floor_leaves_it_unchanged() {
+        let store = create_store_with_history_gap().await;
+
+        rollback_to_height(&store.db.db, Height::new(51), false).unwrap();
+
+        assert_eq!(
+            store.history_min_height().await.unwrap(),
+            Some(Height::new(50))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rollback_dry_run_leaves_the_floor_unchanged() {
+        let store = create_store_with_history_gap().await;
+
+        rollback_to_height(&store.db.db, Height::new(30), true).unwrap();
+
+        assert_eq!(
+            store.history_min_height().await.unwrap(),
+            Some(Height::new(50))
+        );
+    }
+
+    /// Batch size 1 walks certificates 50-52 as three windows. A dry run counts
+    /// those three rows and leaves the store as it was.
+    #[tokio::test]
+    async fn rollback_dry_run_over_several_windows_counts_rows_without_deleting() {
+        let store = create_store_with_history_gap().await;
+        let mut batches = 0u32;
+
+        let report = rollback_to_height_inner(&store.db.db, Height::new(30), 1, true, || {
+            batches = batches.saturating_add(1);
+            true
+        })
+        .unwrap();
+
+        assert_eq!(batches, 3);
+        assert_eq!(report.certificates, 3);
+        assert_eq!(store.max_height().await.unwrap(), Some(Height::new(52)));
+        assert_eq!(
+            store.history_min_height().await.unwrap(),
+            Some(Height::new(50))
+        );
+        // Heights 1-3 sit below the floor, so the read API withholds them. The table
+        // still holds every certificate the dry run counted.
+        let tx = store.db.db.begin_read().unwrap();
+        let certs = tx.open_table(CERTIFICATES_TABLE).unwrap();
+        for height in [1_u64, 2, 3, 50, 51, 52] {
+            assert!(
+                certs.get(Height::new(height)).unwrap().is_some(),
+                "height {height} should still be stored"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_misbehavior_evidence_below_floor_reads_as_absent() {
+        let store = create_store_with_history_gap().await;
+
+        // Inside the served history an absent row means "no misbehavior observed"; below
+        // the floor the node never held the height and must not make that claim.
+        assert!(store
+            .get_misbehavior_evidence(Some(Height::new(48)))
+            .await
+            .unwrap()
+            .is_none());
+
+        let served = store
+            .get_misbehavior_evidence(Some(Height::new(51)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(served.is_empty());
+        assert_eq!(served.height, Height::new(51));
+    }
+
+    #[tokio::test]
+    async fn test_get_proposal_monitor_data_below_floor_reads_as_absent() {
+        let store = create_store_with_history_gap().await;
+        // A real row below the floor, so this pins the gate rather than a missing row.
+        store_proposal_monitor_at_height(&store, Height::new(2)).await;
+        store_proposal_monitor_at_height(&store, Height::new(51)).await;
+
+        assert!(store
+            .get_proposal_monitor_data(Some(Height::new(2)))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_proposal_monitor_data(Some(Height::new(51)))
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn test_get_invalid_payloads_below_floor_reads_as_absent() {
+        let store = create_store_with_history_gap().await;
+
+        assert!(store
+            .get_invalid_payloads(Some(Height::new(48)))
+            .await
+            .unwrap()
+            .is_none());
+
+        let served = store
+            .get_invalid_payloads(Some(Height::new(51)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(served.payloads.is_empty());
+        assert_eq!(served.height, Height::new(51));
+    }
+
     #[tokio::test]
     async fn test_get_certificate_range_missing_row_is_internal() {
         let store = create_store().await;
@@ -4174,6 +6903,7 @@ mod tests {
                 address: Address::new([7u8; 20]),
                 double_votes: vec![],
                 double_proposals: vec![],
+                public_key: None,
             }],
         };
         store.store_misbehavior_evidence(evidence).await.unwrap();
@@ -4410,6 +7140,27 @@ mod tests {
         };
         assert_eq!(reason, RangeFailureReason::NotRecorded);
         assert_eq!(failed_heights, vec![Height::new(3)]);
+    }
+
+    #[tokio::test]
+    async fn test_get_proposal_monitor_present_skips_holes() {
+        let store = create_store().await;
+        store_blocks_at_heights(&store, &(1..=5).collect::<Vec<_>>()).await;
+        for h in [1u64, 2, 4, 5] {
+            store_proposal_monitor_at_height(&store, Height::new(h)).await;
+        }
+
+        let result = store
+            .get_proposal_monitor_data_present(Height::new(1), 5, usize::MAX)
+            .await
+            .map(unpaged)
+            .unwrap();
+
+        let Some(RangeQueryResult::Complete(items)) = result else {
+            panic!("expected complete present-rows range");
+        };
+        let heights: Vec<u64> = items.iter().map(|m| m.height.as_u64()).collect();
+        assert_eq!(heights, vec![1, 2, 4, 5]);
     }
 
     #[tokio::test]

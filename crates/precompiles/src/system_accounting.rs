@@ -17,7 +17,6 @@
 use crate::helpers::{
     check_delegatecall, check_staticcall, new_reverted_with_early_penalty, read, write,
     PrecompileErrorOrRevert, ERR_EXECUTION_REVERTED, ERR_INVALID_CALLER,
-    PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
 };
 use crate::precompile;
 use alloy_evm::Evm;
@@ -151,11 +150,7 @@ precompile!(run_system_accounting, precompile_input, hardfork_flags; {
 
             // Decode arguments passed to blocklist function
             let (block_number, gas_values) = abi_decode_raw_borrowed::<ISystemAccounting::storeGasValuesCall>(input)
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, reservoir, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
+                .map_err(|_| new_reverted_with_early_penalty(gas_counter, reservoir, ERR_EXECUTION_REVERTED))?;
 
             // Check caller
             if precompile_input.caller != ARC_SYSTEM_CALLER {
@@ -194,11 +189,7 @@ precompile!(run_system_accounting, precompile_input, hardfork_flags; {
 
             // Decode arguments passed to blocklist function
             let (block_number,) = abi_decode_raw_borrowed::<ISystemAccounting::getGasValuesCall>(input)
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, reservoir, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
+                .map_err(|_| new_reverted_with_early_penalty(gas_counter, reservoir, ERR_EXECUTION_REVERTED))?;
 
             // Read stored value
             let storage_slot = compute_gas_values_storage_slot(block_number);
@@ -442,6 +433,7 @@ mod tests {
             is_static: false,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         call_system_accounting(ctx, &inputs, baseline_flags())
@@ -472,6 +464,7 @@ mod tests {
             is_static: false,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         let res = call_system_accounting(ctx, &inputs, baseline_flags())
@@ -607,6 +600,7 @@ mod tests {
                 is_static: false,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let res = call_system_accounting(&mut ctx, &inputs, baseline_flags())
@@ -699,6 +693,7 @@ mod tests {
             is_static: false,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         let res = call_system_accounting(&mut ctx, &inputs, hardfork_flags)
@@ -889,6 +884,7 @@ mod tests {
                     is_static: false,
                     return_memory_offset: 0..0,
                     reservoir: 0,
+                    charged_new_account_state_gas: false,
                 };
 
                 let res = call_system_accounting(&mut ctx, &inputs, hardfork_flags)
@@ -946,6 +942,7 @@ mod tests {
                 is_static: false,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
             let res = call_system_accounting(&mut ctx, &inputs, hardfork_flags)
                 .unwrap()
@@ -1084,6 +1081,7 @@ mod tests {
             is_static: false,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         // gas_limit == CALL_STIPEND: sentry fires immediately; no auth check,
@@ -1170,6 +1168,7 @@ mod tests {
             is_static: false,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         // Gas = COLD_SLOAD_COST - 1: must OOG at the cold charge, zero DB reads.
@@ -1254,6 +1253,7 @@ mod tests {
             is_static: false,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         // Gas = COLD_SLOAD_COST - 1: OOG at the cold charge, before the sload DB read.
@@ -1456,6 +1456,7 @@ mod tests {
                 is_static: true,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let result = call_system_accounting(&mut ctx, &inputs, hardfork_flags)
@@ -1498,6 +1499,7 @@ mod tests {
                 is_static: true,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let result = call_system_accounting(&mut ctx, &read_inputs, hardfork_flags)
@@ -1557,6 +1559,7 @@ mod tests {
                 is_static: false,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
             assert_provider_db_error_is_fatal(
                 call_system_accounting(&mut ctx, &inputs, hardfork_flags),

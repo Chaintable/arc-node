@@ -34,8 +34,7 @@
 /// are converted into an `Ok(PrecompileOutput)` carrying the revert or halt
 /// payload; `PrecompileErrorOrRevert::Fatal(...)` becomes
 /// `Err(PrecompileError::Fatal)`. If the calldata is shorter than 4 bytes or
-/// the selector is unknown, the macro charges
-/// `PRECOMPILE_EARLY_REVERT_GAS_PENALTY` and returns a revert.
+/// the selector is unknown, the macro reverts via `new_reverted_with_early_penalty`.
 ///
 /// # Example
 /// ```rust,ignore
@@ -107,8 +106,8 @@ macro_rules! precompile {
             let gas_counter = revm_interpreter::Gas::new($precompile_input.gas);
 
             if input_bytes.len() < 4 {
-                return $crate::helpers::PrecompileErrorOrRevert::new_reverted_with_penalty(
-                    gas_counter, reservoir, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, "Input too short").into();
+                return $crate::helpers::new_reverted_with_early_penalty(
+                    gas_counter, reservoir, "Input too short").into();
             }
 
             let selector: [u8; 4] = input_bytes[0..4].try_into().unwrap();
@@ -121,8 +120,8 @@ macro_rules! precompile {
                     }
                 ),*
                 _ => {
-                    return $crate::helpers::PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, reservoir, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, "Invalid selector").into();
+                    return $crate::helpers::new_reverted_with_early_penalty(
+                        gas_counter, reservoir, "Invalid selector").into();
                 },
             };
 
