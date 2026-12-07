@@ -33,7 +33,7 @@ use `v<base-version>-ct.N` tags. Use a fixed tag after its build and manifest jo
 succeed; provisioning all three public ECR repositories is a maintainer prerequisite.
 
 The execution images contain `arc-node-execution` and `arc-snapshots`; the consensus
-image contains `arc-node-consensus` and `arc-snapshots`. Both use Debian 12 with Bash,
+image contains `arc-node-consensus` and `arc-snapshots`. Both use Debian 13 with Bash,
 `sh`, and coreutils for Kubernetes init/runmode scripts, retaining user `arc`
 (UID/GID 999) and their direct binary entrypoints. The consensus client and external
 ETL remain separate services. The Arc

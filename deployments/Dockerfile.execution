@@ -127,6 +127,7 @@ COPY --from=chef /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificat
 # Kubernetes init/runmode scripts require Bash, coreutils and standalone kill.
 # Match the Debian 13 build environment.
 COPY assets/apt/apt-retry.conf /etc/apt/apt.conf.d/apt-retry.conf
+COPY assets/apt/apt-https-cainfo.conf /etc/apt/apt.conf.d/apt-https-cainfo.conf
 COPY assets/apt/debian.sources /etc/apt/sources.list.d/debian.sources
 RUN rm -f /etc/apt/sources.list && \
     apt-get update && \

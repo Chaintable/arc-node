@@ -108,7 +108,7 @@ fn v1_bundle(
 ///
 /// The fields are private because a caller must not pair a `hash` with commitments it does not
 /// commit to. Build one with [`from_sealed_arc_header`][Self::from_sealed_arc_header] or by decoding.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArcRpcHeader {
     /// The standard `eth_` header, carrying the block hash the node sealed.
     #[serde(flatten)]
