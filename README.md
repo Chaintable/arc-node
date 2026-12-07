@@ -33,7 +33,7 @@ use `v<base-version>-ct.N` tags. Use a fixed tag after its build and manifest jo
 succeed; provisioning all three public ECR repositories is a maintainer prerequisite.
 
 The execution images contain `arc-node-execution` and `arc-snapshots`; the consensus
-image contains `arc-node-consensus` and `arc-snapshots`. Both use Debian 12 with Bash,
+image contains `arc-node-consensus` and `arc-snapshots`. Both use Debian 13 with Bash,
 `sh`, and coreutils for Kubernetes init/runmode scripts, retaining user `arc`
 (UID/GID 999) and their direct binary entrypoints. The consensus client and external
 ETL remain separate services. The Arc
@@ -74,9 +74,6 @@ Chaintable contribution and vulnerability-reporting processes.
   <a href="https://www.arc.io/"><img src="https://img.shields.io/badge/Website-arc.io-blue" alt="Website"></a>
 </p>
 
-> [!IMPORTANT]
-> Arc is currently in testnet, and this is alpha software currently undergoing audits.
-
 Arc is an open EVM-compatible layer 1 built on [Malachite](https://github.com/circlefin/malachite) consensus, delivering the performance and reliability needed to meet the new demands of the global internet economy. 
 
 ## Features
@@ -98,6 +95,13 @@ Arc is an open EVM-compatible layer 1 built on [Malachite](https://github.com/ci
 
 See [Installation](docs/installation.md) for how to obtain the Arc node
 binaries or Docker images (pre-built, from source, or via Docker).
+
+### Releases
+
+`main` may not include the newest patch release: patch releases (`vX.Y.Z`,
+`Z` > 0) are published on the `release/X.Y` branch. Build from a release tag,
+not from `main`. See [Versions](docs/installation.md#versions) for the version
+to run on each network.
 
 ### Run
 

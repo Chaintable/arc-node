@@ -42,8 +42,8 @@ use crate::utils::sync_state::SyncState;
 
 use super::types::{
     AddOrRemovePersistentPeerBody, HeightRangeParams, RpcAppStatus, RpcCommitCertificate,
-    RpcConsensusStateDump, RpcInvalidPayloads, RpcMisbehaviorEvidence, RpcNetworkStateDump,
-    RpcProposalMonitorData, RpcRangePage,
+    RpcConsensusStateDump, RpcInvalidPayloads, RpcMisbehaviorEvidence, RpcMisbehaviorEvidenceV2,
+    RpcNetworkStateDump, RpcProposalMonitorData, RpcRangePage,
 };
 use super::types::{TxConsensusReq, TxNetworkReq};
 
@@ -253,7 +253,12 @@ pub(crate) async fn get_misbehavior_evidence(
                     );
                     request_error_to_response(e).into_response()
                 }
-                Ok(Some(evidence)) => Json(RpcMisbehaviorEvidence::from(evidence)).into_response(),
+                Ok(Some(evidence)) => match version {
+                    ApiVersion::V1 => Json(RpcMisbehaviorEvidence::from(evidence)).into_response(),
+                    ApiVersion::V2 => {
+                        Json(RpcMisbehaviorEvidenceV2::from(evidence)).into_response()
+                    }
+                },
                 Ok(None) => (
                     StatusCode::NOT_FOUND,
                     Json(json!({"error": "Misbehavior evidence not found"})),
@@ -277,7 +282,10 @@ pub(crate) async fn get_misbehavior_evidence(
                     Json(json!({"error": "Misbehavior evidence not found"})),
                 )
                     .into_response(),
-                Ok(Some(page)) => range_response::<_, RpcMisbehaviorEvidence>(from, to, page),
+                Ok(Some(page)) => match version {
+                    ApiVersion::V1 => range_response::<_, RpcMisbehaviorEvidence>(from, to, page),
+                    ApiVersion::V2 => range_response::<_, RpcMisbehaviorEvidenceV2>(from, to, page),
+                },
             }
         }
     }
@@ -398,7 +406,7 @@ pub(crate) async fn get_status(
         record_app_request_full(&metrics, e, AppRequest::LABEL_GET_STATUS);
     }
     result
-        .map(|cert| Json(RpcAppStatus::from(cert)))
+        .map(|status| Json(RpcAppStatus::from(status)))
         .map_err(request_error_to_response)
 }
 
@@ -479,15 +487,6 @@ pub(crate) async fn add_persistent_peer(
     };
 
     tracing::debug!(?version, ?addr, "add_persistent_peer called");
-
-    // For future ref: https://github.com/circlefin/malachite/pull/1485
-    // let has_p2p = addr.iter().any(|p| matches!(p, multiaddr::Protocol::P2p(_)));
-    // if !has_p2p {
-    //     let body = Json(json!({
-    //         "error": "Multiaddr must include /p2p/<peer_id>, e.g. /ip4/127.0.0.1/tcp/26656/p2p/12D3KooW..."
-    //     }));
-    //     return (StatusCode::BAD_REQUEST, body).into_response();
-    // }
 
     match NetworkRequest::add_persistent_peer(&tx_network_req, addr).await {
         Ok(Ok(())) => (StatusCode::OK, Json(json!({ "status": "ok" }))).into_response(),

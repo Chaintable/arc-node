@@ -26,15 +26,20 @@ It serves as the execution client that processes transactions, executes smart co
 
 ### a) Full Node
 
-**Minimal example with IPC** (recommended for colocated execution and consensus):
+**Minimal example**:
 
 ```bash
 arc-node-execution node \
   --chain=assets/localdev/genesis.json \
   --http --http.port=8545 \
   --ipcpath=/tmp/reth.ipc \
+  --auth-ipc --auth-ipc.path=/tmp/auth.ipc \
   --full
 ```
+
+The consensus layer reaches the execution layer over these two sockets:
+`--ipcpath` serves the standard Ethereum JSON-RPC API, `--auth-ipc.path` the
+authenticated Engine API.
 
 **Full example with detailed configuration**:
 
@@ -46,17 +51,11 @@ arc-node-execution node \
   --http.api=eth,net,web3,txpool,trace,debug \
   --http.corsdomain="*" \
   --ws --ws.addr=0.0.0.0 --ws.port=8546 \
-  --authrpc.addr=0.0.0.0 --authrpc.port=8551 --authrpc.jwtsecret=jwtsecret \
   --ipcpath=/tmp/reth.ipc \
+  --auth-ipc --auth-ipc.path=/tmp/auth.ipc \
   --metrics=0.0.0.0:9001 \
   --enable-arc-rpc \
   --full
-```
-
-Note: to generate a JWT (JSON web token), use the following command:
-
-```bash
-openssl rand -hex 32 | tr -d "\n" > "jwtsecret"
 ```
 
 ### b) Unsafe RPC Node
@@ -66,14 +65,14 @@ Use RPC nodes to interact with the Arc network via API. While they don't partici
 In this mode, consensus data is not verified. It is essential to only follow and synchronize with a trusted node.
 
 ```bash
-# Download snapshot (this will help you sync much faster)
-arc-node-execution download
+# Download a minimal snapshot to speed up sync
+arc-snapshots download --chain arc-testnet
 
 arc-node-execution node \
+  --chain arc-testnet \
   --unsafe-follow \
   --http --http.port=8545 \
   --http.api eth,net,web3,txpool,trace \
-  --enable-arc-rpc \
   --minimal
 ```
 
@@ -90,7 +89,7 @@ for details on setting up a verified full node.
 
 #### CLI Flags
 
-For a complete list of available flags, see the [Reth CLI reference](https://reth.rs/cli/reth/node/) or run:
+Run `arc-node-execution node --help` for this binary's flags and Arc defaults. Arc changes some of the upstream defaults listed in the [Reth CLI reference](https://reth.rs/cli/reth/node/).
 
 ```bash
 arc-node-execution node --help
@@ -103,8 +102,8 @@ In addition to standard Reth flags, `arc-node-execution` provides the following 
 | Flag | Default | Environment Variable | Description |
 |------|---------|---------------------|-------------|
 | `--enable-arc-rpc` | `false` | - | Enable custom ARC RPC namespace (certificates, etc.) |
-| `--arc-rpc-upstream-url <URL>` | - | `ARC_RPC_UPSTREAM_URL` | Upstream malachite-app base URL for ARC RPC (e.g., `http://127.0.0.1:31000`). Only read if `--enable-arc-rpc` is set |
-| `--unsafe-follow [URL]` | - | `ARC_UNSAFE_FOLLOW_URL` | Run an RPC node (unsafe - no verification). Use without value for auto-config or specify WebSocket URL (e.g., `ws://trusted-node:8546`) |
+| `--arc-rpc-upstream-url <URL>` | `http://127.0.0.1:31000` | `ARC_RPC_UPSTREAM_URL` | Base URL of the `arc-node-consensus` REST API that ARC RPC forwards certificate requests to. Only read if `--enable-arc-rpc` is set |
+| `--unsafe-follow [URL]` | - | `ARC_UNSAFE_FOLLOW_URL` | Run an RPC node without consensus verification. Auto-configuration without a URL works only on Arc Testnet and localdev. Other supported chains require an explicit URL (e.g., `ws://trusted-node:8546`) |
 | `--invalid-tx-list-enable[=<bool>]` | `true` | - | Enable the invalid transaction list feature. Opt out with `--invalid-tx-list-enable=false`. |
 | `--invalid-tx-list-cap <CAPACITY>` | `100000` | - | Maximum capacity of the invalid tx list LRU cache. Only read if `--invalid-tx-list-enable` is `true`. |
 | `--arc.rpc.max-batch-entries <N>` | `100` | - | Maximum number of entries permitted in a JSON-RPC batch request. Oversized batches are rejected with JSON-RPC error `-32600` before any per-entry handler runs. Must be `>= 1`. |
@@ -114,12 +113,13 @@ In addition to standard Reth flags, `arc-node-execution` provides the following 
 | `--arc.builder.deadline <MS>` | Reth `builder.deadline` | `ARC_BUILDER_DEADLINE_MS` | Maximum transaction-selection duration in milliseconds. Overrides the equivalent Reth builder setting. |
 | `--arc.builder.wait-for-payload <BOOL>` | `true` | `ARC_BUILDER_WAIT_FOR_PAYLOAD` | Wait for in-flight payload building when `engine_getPayload` arrives early instead of racing an empty block. |
 | `--full` | - | - | Full-node pruning preset. Fully prunes sender recovery; keeps the last 237,600 blocks for all other segments. Also sets `--prune.block-interval=128`. Mutually exclusive with `--minimal`. |
-| `--minimal` | - | - | Minimal-storage pruning preset. Fully prunes sender recovery; keeps transaction lookup for 64 blocks, receipts for 64 blocks, account/storage history for 10,064 blocks, and block bodies for 237,600 blocks. Also sets `--prune.block-interval=128`. Mutually exclusive with `--full`. |
+| `--minimal` | - | - | Minimal-storage pruning preset. Fully prunes sender recovery; keeps transaction lookup for 64 blocks, receipts for 64 blocks, and account/storage history and block bodies for 10,064 blocks. Also sets `--prune.block-interval=128`. Mutually exclusive with `--full`. |
 | `--arc.expose-pending-txs` | `false` | - | Expose pending-tx RPCs. By default pending-tx subscriptions, filters, pending-block queries, and pool-only `eth_getTransactionBySenderAndNonce` results are hidden — set this on trusted / internal nodes where exposing pending state is intentional. |
 | `--public-api` | `false` | - | Convenience flag for externally-exposed RPC nodes. Forces pending-tx hiding and warns if `--http.api` / `--ws.api` expose namespaces outside `{eth, net, web3, rpc}`. Conflicts with `--arc.expose-pending-txs`. |
 | `--arc.rpc.allow-unprotected-txs` | `false` | - | Accept pre-EIP-155 transactions through raw transaction submission RPC methods. |
 | `--arc.tx.relays <URLS>` | - | `ARC_TX_RELAYS` | Ordered comma-separated relay URLs for transaction failover. Conflicts with `--rpc.forwarder`. |
 | `--arc.tx.relays.timeout <DURATION>` | `10s` | `ARC_TX_RELAYS_TIMEOUT` | Timeout for each transaction relay attempt. Accepts a duration or a number of seconds. |
+| `--consensus-ipcpath <PATH>` | - | - | IPC path of a second RPC server reserved for `arc-node-consensus`. It runs its own `eth` API instance, with its own blocking-IO permits and state cache sized by `--rpc.max-blocking-io-requests` and `--rpc-cache.*`, and serves only `eth_chainId`, `eth_getBlockByNumber`, and `eth_call`. Point the consensus `--eth-socket` at this path. Must differ from `--ipcpath` and `--auth-ipc.path`. When unset, consensus uses `--ipcpath`. |
 | `--txpool.rebroadcast-interval <SECONDS>` | `60` | - | Interval in seconds between transaction rebroadcast attempts. Set to `0` to disable. |
 | `--pprof.addr <ADDR>` | `0.0.0.0:6061` | - | Address for the pprof HTTP server. |
 | `--pprof.heap-prof` | `false` | - | Enable heap profiling when the binary is built with the `pprof` feature. |
@@ -171,7 +171,16 @@ arc-node-execution node \
 
 Reth runs the calls of one `eth_callMany` request sequentially, in a single blocking task that holds one database read transaction and one blocking-IO permit. That permit is the same permit `eth_call` takes, and one permit covers every call in the request. This cap governs how long one request can hold the permit and the read transaction; raising it lengthens that window, so raise it only on a node serving trusted tooling.
 
-The cap bounds the number of calls per request, not the cost of each one and not how many requests arrive at once. A caller sending many small `eth_callMany` requests still reaches the concurrency allowed by `--rpc.max-connections` and never trips this limit. `--rpc.gascap` does not bound each call either: a call that omits `gas` and sets a non-zero `gasPrice` gets as much gas as its balance pays for, up to the block gas limit, and a balance override together with `blockOverride.gasLimit` lifts both bounds. Use `arc_rpc_call_many_rejected_total`, labelled by reason, to tune either limit.
+The cap bounds the number of calls per request, not the cost of each one and not how
+many requests arrive at once.
+A caller sending many small `eth_callMany` requests runs at most
+`--rpc.max-blocking-io-requests` of them at once (default 64), because each request holds one blocking-IO permit.
+Further requests wait for a permit.
+This call cap does not limit that concurrency.
+`--rpc.gascap` bounds the gas of each call, including a call that omits `gas`: a
+non-zero `gasPrice` can lower that call's gas to what its balance pays for, but
+neither a balance override nor `blockOverride.gasLimit` raises it above the cap.
+Use `reth_arc_rpc_call_many_rejected_total`, labelled by reason, to tune either limit.
 
 ### Init
 
@@ -234,7 +243,9 @@ RPC surface.
 |----------------|----------|
 | `eth_subscribe("newPendingTransactions")` | Error -32001 |
 | `eth_newPendingTransactionFilter` | Error -32001 |
+| `eth_pendingTransactions` | Error -32001 |
 | `eth_getBlockByNumber("pending")` | Returns `null` (success) |
+| `eth_getBlockReceipts`, `eth_getBlockAccessList`, `eth_getBlockAccessListRaw`, `eth_getBlockTransactionCountByNumber`, `eth_getTransactionByBlockNumberAndIndex`, `eth_getRawTransactionByBlockNumberAndIndex`, `eth_getUncleCountByBlockNumber`, `eth_getUncleByBlockNumberAndIndex`, `eth_getBlockAccessListByBlockNumber`, `eth_getHeaderByNumber` with the `pending` block tag | Returns `null` (success). For `eth_getBlockReceipts`, `eth_getBlockAccessList`, and `eth_getBlockAccessListRaw`, this also applies to `{"blockNumber":"pending"}`. |
 | `eth_getTransactionBySenderAndNonce` | Mined txs returned; pool-only answers return `null` (success) |
 
 **When the filter is disabled (`--arc.expose-pending-txs`):**
@@ -266,10 +277,15 @@ Arc-specific execution metrics:
 | Metric | Type | Description |
 |--------|------|-------------|
 | `reth_arc_node_version_info` | Gauge | Node version information, labeled by `version` and `git_commit`. |
-| `reth_arc_payload_stage_duration_seconds` | Histogram | Payload build stage duration, labeled by `stage`. |
-| `reth_arc_payload_total_duration_seconds` | Histogram | Total payload build duration. |
+| `reth_arc_payload_stage_duration_seconds` | Summary | Payload build stage duration, labeled by `stage`. |
+| `reth_arc_payload_total_duration_seconds` | Summary | Total payload build duration. |
 | `reth_arc_payload_build_outcome_total` | Counter | Payload build outcome count, labeled by `outcome` (`better`, `aborted`, `cancelled`, `failed`). |
+| `reth_arc_payload_state_root_source_total` | Counter | Payload state root source count, labeled by `source` (`sparse_trie`, `sync`). |
+| `reth_arc_rpc_call_many_rejected_total` | Counter | Requests rejected by the `eth_callMany` guard, labeled by `reason` (`call_count`, `state_overrides`, `unreadable_params`). |
+| `reth_arc_tx_blocklist_rejection_total` | Counter | Transactions rejected during mempool validation because a transaction address is blocklisted. |
 | `reth_arc_tx_denylist_rejection_total` | Counter | Transactions rejected during mempool validation because a transaction address is denylisted. |
+| `reth_arc_tx_relay_failovers_total` | Counter | Upstream attempts that fail and trigger failover, including the last upstream in a pass. |
+| `reth_arc_tx_relay_exhausted_total` | Counter | Full relay passes in which no upstream answered. |
 | `reth_arc_invalid_tx_list_size` | Gauge | Current number of transaction hashes in the invalid transaction list. |
 | `reth_arc_invalid_tx_list_hits_total` | Counter | Transactions rejected because their hash is in the invalid transaction list. |
 | `reth_arc_invalid_tx_list_inserts_total` | Counter | Transaction hashes inserted into the invalid transaction list. |

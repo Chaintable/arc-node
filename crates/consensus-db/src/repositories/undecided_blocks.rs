@@ -30,6 +30,30 @@ pub trait UndecidedBlocksRepository {
         round: Round,
     ) -> Result<Vec<ConsensusBlock>, Self::Error>;
 
+    /// Lists the hashes of the undecided blocks for the given height and round,
+    /// without reading the blocks.
+    async fn get_hashes_by_round(
+        &self,
+        height: Height,
+        round: Round,
+    ) -> Result<Vec<BlockHash>, Self::Error>;
+
+    /// Lists the round and hash of every undecided block for the given height,
+    /// without reading the blocks.
+    async fn get_keys_by_height(
+        &self,
+        height: Height,
+    ) -> Result<Vec<(Round, BlockHash)>, Self::Error>;
+
+    /// Gets the undecided block with the given height, round and block hash.
+    /// Returns `None` if no such block exists.
+    async fn get_by_round_and_hash(
+        &self,
+        height: Height,
+        round: Round,
+        block_hash: BlockHash,
+    ) -> Result<Option<ConsensusBlock>, Self::Error>;
+
     /// Gets the undecided block with the given height and block hash.
     /// Scans across all rounds, returning the first match found.
     /// Returns `None` if no such block exists.
@@ -65,6 +89,32 @@ where
         (*self).get_by_round(height, round).await
     }
 
+    async fn get_hashes_by_round(
+        &self,
+        height: Height,
+        round: Round,
+    ) -> Result<Vec<BlockHash>, Self::Error> {
+        (*self).get_hashes_by_round(height, round).await
+    }
+
+    async fn get_keys_by_height(
+        &self,
+        height: Height,
+    ) -> Result<Vec<(Round, BlockHash)>, Self::Error> {
+        (*self).get_keys_by_height(height).await
+    }
+
+    async fn get_by_round_and_hash(
+        &self,
+        height: Height,
+        round: Round,
+        block_hash: BlockHash,
+    ) -> Result<Option<ConsensusBlock>, Self::Error> {
+        (*self)
+            .get_by_round_and_hash(height, round, block_hash)
+            .await
+    }
+
     async fn get_by_hash(
         &self,
         height: Height,
@@ -95,6 +145,30 @@ impl UndecidedBlocksRepository for Store {
         round: Round,
     ) -> Result<Vec<ConsensusBlock>, Self::Error> {
         self.get_undecided_blocks(height, round).await
+    }
+
+    async fn get_hashes_by_round(
+        &self,
+        height: Height,
+        round: Round,
+    ) -> Result<Vec<BlockHash>, Self::Error> {
+        self.get_undecided_block_hashes(height, round).await
+    }
+
+    async fn get_keys_by_height(
+        &self,
+        height: Height,
+    ) -> Result<Vec<(Round, BlockHash)>, Self::Error> {
+        self.get_undecided_block_keys(height).await
+    }
+
+    async fn get_by_round_and_hash(
+        &self,
+        height: Height,
+        round: Round,
+        block_hash: BlockHash,
+    ) -> Result<Option<ConsensusBlock>, Self::Error> {
+        self.get_undecided_block(height, round, block_hash).await
     }
 
     async fn get_by_hash(

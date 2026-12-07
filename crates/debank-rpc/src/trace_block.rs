@@ -3,16 +3,16 @@
 //! Replays all transactions in a block, collecting DeBank-format traces, events,
 //! and state diffs for consumption by background-tracer → S3/Kafka → leafage-evm.
 
-use alloy_consensus::{BlockHeader, Transaction};
+use alloy_consensus::{transaction::TxHashRef, BlockHeader, Transaction};
 use alloy_eips::BlockId;
 use alloy_primitives::{Address, Bytes, Log, B256};
-use alloy_rpc_types_eth::Header;
+use arc_consensus_types::rpc_header::ArcRpcHeader;
 use arc_evm::ArcEvmConfig;
+use arc_primitives::ArcPrimitives;
 use jsonrpsee::core::RpcResult;
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
-use reth_ethereum_primitives::EthPrimitives;
 use reth_evm::{block::TxResult, execute::BlockExecutor, ConfigureEvm, Evm};
-use reth_primitives_traits::{BlockBody, NodePrimitives};
+use reth_primitives_traits::BlockBody;
 use reth_provider::ChainSpecProvider;
 use reth_revm::{database::StateProviderDatabase, State};
 use reth_rpc_eth_api::{
@@ -21,7 +21,8 @@ use reth_rpc_eth_api::{
     },
     EthApiTypes, RpcNodeCore,
 };
-use reth_rpc_eth_types::{cache::db::StateProviderTraitObjWrapper, EthApiError};
+use reth_rpc_eth_types::EthApiError;
+use reth_storage_api::EvmStateProviderAdapter;
 use revm::{bytecode::opcode::OpCode, database::states::bundle_state::BundleRetention};
 use revm_inspectors::tracing::{OpcodeFilter, TracingInspector, TracingInspectorConfig};
 
@@ -86,7 +87,7 @@ impl<Eth> DebankTraceBlock<Eth> {
 impl<Eth> DebankTraceBlock<Eth>
 where
     Eth: EthApiTypes
-        + RpcNodeCore<Evm = ArcEvmConfig, Primitives = EthPrimitives>
+        + RpcNodeCore<Evm = ArcEvmConfig, Primitives = ArcPrimitives>
         + EthBlocks
         + LoadBlock
         + LoadReceipt
@@ -94,7 +95,6 @@ where
         + SpawnBlocking
         + TraceExt
         + 'static,
-    Eth::Primitives: NodePrimitives<BlockHeader = alloy_consensus::Header>,
     Eth::Provider: ChainSpecProvider<ChainSpec: EthChainSpec + EthereumHardforks>,
 {
     /// Build `DebankOutPut` for the given block.
@@ -119,12 +119,8 @@ where
                 .unwrap_or(0),
         };
 
-        let debank_header = Header {
-            inner: block.header().clone(),
-            hash: block.hash(),
-            total_difficulty: None,
-            size: None,
-        };
+        let debank_header =
+            ArcRpcHeader::from_sealed_arc_header(block.sealed_header().clone(), None);
 
         // Genesis block: synthetic txs from chain spec
         if block.number() == 0 {
@@ -173,9 +169,6 @@ where
             let tx = &block_txs[index];
             let receipt = &receipts[index];
 
-            // Arc has only standard tx types (no AA tx); use trait accessors
-            // directly. Tempo-only fields (`calls`, `fee_token`, `signature`, ...)
-            // stay at their `None`/default values for schema compatibility.
             let dtx = DebankTransaction {
                 id: receipt.transaction_hash().to_string(),
                 from: receipt.from(),
@@ -246,7 +239,7 @@ where
                 let trace_pass_provider = eth_api.state_at_block_id(parent_block_id).await?;
 
                 let pre_db = State::builder()
-                    .with_database(StateProviderDatabase::new(StateProviderTraitObjWrapper(
+                    .with_database(StateProviderDatabase::new(EvmStateProviderAdapter(
                         pre_state,
                     )))
                     .build();
@@ -257,7 +250,7 @@ where
                 let mut canonical_outcomes = Vec::with_capacity(tx_hashes.len());
                 let bundle = {
                     let mut state_db = State::builder()
-                        .with_database(StateProviderDatabase::new(StateProviderTraitObjWrapper(
+                        .with_database(StateProviderDatabase::new(EvmStateProviderAdapter(
                             state_pass_provider,
                         )))
                         .with_bundle_update()
@@ -319,7 +312,7 @@ where
                 let state_diff = get_storage_diffs_from_bundle(bundle, pre_db);
 
                 let mut trace_db = State::builder()
-                    .with_database(StateProviderDatabase::new(StateProviderTraitObjWrapper(
+                    .with_database(StateProviderDatabase::new(EvmStateProviderAdapter(
                         trace_pass_provider,
                     )))
                     .build();
@@ -485,7 +478,7 @@ fn debank_transaction_target(
 impl<Eth> crate::DebankTraceApiServer for DebankTraceBlock<Eth>
 where
     Eth: EthApiTypes
-        + RpcNodeCore<Evm = ArcEvmConfig, Primitives = EthPrimitives>
+        + RpcNodeCore<Evm = ArcEvmConfig, Primitives = ArcPrimitives>
         + EthBlocks
         + EthTransactions
         + LoadBlock
@@ -494,7 +487,6 @@ where
         + SpawnBlocking
         + TraceExt
         + 'static,
-    Eth::Primitives: NodePrimitives<BlockHeader = alloy_consensus::Header>,
     Eth::Provider: ChainSpecProvider<ChainSpec: EthChainSpec + EthereumHardforks>,
 {
     async fn trace_debank_block(&self, block_id: BlockId) -> RpcResult<DebankOutPut> {
@@ -532,7 +524,11 @@ mod tests {
         for (key, old, new) in slots {
             account.storage.insert(
                 U256::from(*key),
-                EvmStorageSlot::new_changed(U256::from(*old), U256::from(*new), 0),
+                EvmStorageSlot::new_changed(
+                    U256::from(*old),
+                    U256::from(*new),
+                    revm::state::TransactionId::ZERO,
+                ),
             );
         }
         let mut state = EvmState::default();

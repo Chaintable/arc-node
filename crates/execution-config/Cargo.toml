@@ -11,6 +11,7 @@ repository.workspace = true
 
 [features]
 arbitrary = ["alloy-serde/arbitrary"]
+payload-v1 = []
 test-utils = []
 
 [dependencies]
@@ -23,6 +24,7 @@ alloy-serde.workspace = true
 alloy-sol-types.workspace = true
 
 # arc
+arc-consensus-types.workspace = true
 arc-shared.workspace = true
 
 # misc
@@ -50,6 +52,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+arc-shared = { workspace = true, features = ["test-utils"] }
 clap = { workspace = true, features = ["derive"] }
 reth-ethereum = { workspace = true, features = ["evm"] }
 

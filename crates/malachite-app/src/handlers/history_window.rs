@@ -32,7 +32,7 @@ pub(crate) fn history_window_from_store_reads(
         .map_err(|e| format!("max_height: {e}"))?
         .unwrap_or_default();
     let earliest_height = earliest
-        .map_err(|e| format!("min_height: {e}"))?
+        .map_err(|e| format!("history_min_height: {e}"))?
         .unwrap_or_default();
     Ok((latest_height, earliest_height))
 }
@@ -40,7 +40,7 @@ pub(crate) fn history_window_from_store_reads(
 /// Parallel store reads for the history window. Both queries always run so a
 /// failure still reports which bound failed.
 pub(crate) async fn read_history_window(store: &Store) -> Result<(Height, Height), String> {
-    let (latest, earliest) = tokio::join!(store.max_height(), store.min_height());
+    let (latest, earliest) = tokio::join!(store.max_height(), store.history_min_height());
     history_window_from_store_reads(latest, earliest)
 }
 
@@ -91,12 +91,12 @@ mod tests {
     }
 
     #[test]
-    fn history_window_from_store_reads_tags_min_height_error() {
+    fn history_window_from_store_reads_tags_history_min_height_error() {
         let err = StoreError::other("disk I/O failed");
         let message = history_window_from_store_reads(Ok(None), Err(err)).unwrap_err();
         assert!(
-            message.starts_with("min_height:"),
-            "expected min_height tag, got {message}"
+            message.starts_with("history_min_height:"),
+            "expected history_min_height tag, got {message}"
         );
     }
 

@@ -16,6 +16,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use eyre::{eyre, Context as _};
 use tokio::sync::mpsc::Receiver;
@@ -36,6 +37,7 @@ use arc_consensus_types::proposal_monitor::ProposalMonitor;
 use arc_consensus_types::proposer::{ProposerSelector, RoundRobin};
 use arc_consensus_types::{ArcContext, Height, StoredCommitCertificate};
 use arc_eth_engine::engine::Engine;
+use arc_eth_engine::ENGINE_FORKCHOICE_UPDATED_TIMEOUT;
 
 use crate::handlers::*;
 use crate::metrics::AppMetrics;
@@ -49,88 +51,154 @@ use crate::store::{
     HeightRangePage, RangeFailureReason, RangeQueryResult, Store, MAX_RANGE_QUERY_BYTES,
 };
 use crate::utils::sync_state::SyncState;
+use crate::utils::HaltAndWait;
 
-/// Returned by [`go`] when the consensus channel closes.
-///
-/// During a graceful shutdown the Node actor is stopped first, which closes this
-/// channel on purpose; outside of shutdown it means consensus stopped unexpectedly
-/// and the node should restart.
+/// Returned by [`go`] when the consensus channel closes. Expected during graceful shutdown.
 #[derive(Debug, thiserror::Error)]
 #[error("Consensus channel closed unexpectedly")]
 struct ConsensusChannelClosed;
 
+/// Returned by [`within_shutdown_grace`] when it drops the loop. Expected during graceful
+/// shutdown.
+#[derive(Debug, thiserror::Error)]
+#[error("Application loop dropped after the shutdown grace period")]
+struct ShutdownGraceElapsed;
+
+/// Bounded wait for the application loop to finish its current message after cancellation.
+/// Above the engine's per-call timeout, so a handler waiting on one engine call can finish.
+const APP_SHUTDOWN_GRACE: Duration =
+    ENGINE_FORKCHOICE_UPDATED_TIMEOUT.saturating_add(Duration::from_secs(2));
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     mut state: State,
     channels: Channels<ArcContext>,
     engine: Engine,
     rx_app_req: Receiver<AppRequest>,
+    status_tx: watch::Sender<StatusSnapshot>,
     cancel_token: CancellationToken,
     graceful_shutdown: CancellationToken,
+    safety_hang: watch::Receiver<Option<String>>,
 ) -> eyre::Result<()> {
     if let Some(halt_height) = state.env_config().halt_height {
         warn!("Consensus configured to halt at block height: {halt_height}");
     }
 
-    let (status_tx, status_rx) = watch::channel(state.status_snapshot());
-    // `None` until `ConsensusReady` completes; see `go`.
-    let (heartbeat_tx, heartbeat_rx) = watch::channel(None);
-
+    let (heartbeat_tx, heartbeat_rx) = watch::channel(Instant::now());
     let ctx = AppRequestContext {
         store: state.store().clone(),
         engine: engine.clone(),
         stats: state.stats().clone(),
         metrics: state.metrics().clone(),
         proposer_selector: state.ctx.proposer_selector,
-        status_rx,
+        status_rx: status_tx.subscribe(),
         heartbeat_rx,
     };
 
     let mut app_req_task: JoinHandle<eyre::Result<Never>> =
         tokio::spawn(process_app_requests(rx_app_req, ctx));
 
-    let result = cancel_token
-        .run_until_cancelled_owned(go(
+    // Owned here so the cleanup below reaches an unfinished drive on every exit path.
+    let mut pending_ready: Option<consensus_ready::PendingConsensusReady> = None;
+    let mut pending_finalized: Option<finalized::PendingFinalized> = None;
+
+    let result = within_shutdown_grace(
+        go(
             &mut state,
             channels,
             &engine,
             status_tx,
             heartbeat_tx,
             &mut app_req_task,
-        ))
-        .await;
+            &mut pending_ready,
+            &mut pending_finalized,
+            &cancel_token,
+        ),
+        &cancel_token,
+    )
+    .await;
 
-    // Always abort the app-request task, including on graceful cancellation
-    // where `go` is dropped at an await point and would otherwise detach it.
+    // The app-request task runs until aborted, so it is stopped alongside the loop it serves.
     app_req_task.abort();
+    if let Some(pending) = pending_ready.take() {
+        pending.abort_if_unfinished();
+    }
+    if let Some(pending) = pending_finalized.take() {
+        pending.abort_if_unfinished();
+    }
+    if let Some(finalization) = state.finalization.take() {
+        finalization.abort_if_unfinished();
+    }
 
     let result = match result {
-        Some(Ok(never)) => match never {},
-        Some(Err(e)) => {
-            // A closed consensus channel during a graceful shutdown means the Node
-            // actor was stopped first on purpose, so treat it as a clean exit. Any
-            // other error — or a closed channel outside of shutdown — is a genuine
-            // failure and must still surface so the node restarts.
-            if graceful_shutdown.is_cancelled()
-                && e.downcast_ref::<ConsensusChannelClosed>().is_some()
-            {
+        Ok(()) => {
+            info!("🟢🟢 Application is shutting down gracefully");
+            Ok(())
+        }
+        Err(e) => match app_exit(&e, graceful_shutdown.is_cancelled(), &safety_hang.borrow()) {
+            AppExit::GracefulShutdown => {
                 info!("🟢🟢 Application is shutting down gracefully");
                 Ok(())
-            } else {
+            }
+            AppExit::Halt(reason) => {
+                error!("🔴 Consensus engine hung on a safety failure ({reason}): {e:#}");
+                Err(HaltAndWait::new(format!("consensus safety hang: {reason}")).into())
+            }
+            AppExit::Failure => {
                 error!("🔴 Error in application: {e:#}");
                 error!("🔴 Shutting down");
                 Err(e)
             }
-        }
-        None => {
-            info!("🟢🟢 Application is shutting down gracefully");
-            Ok(())
-        }
+        },
     };
 
     // Create a savepoint in the database helps avoiding its repair on next startup.
     state.savepoint();
 
     result
+}
+
+/// Drives `app_loop` to completion, or until [`APP_SHUTDOWN_GRACE`] has passed since
+/// `cancel_token` fired. In that case `app_loop` is dropped part-way through its message.
+async fn within_shutdown_grace(
+    app_loop: impl Future<Output = eyre::Result<()>>,
+    cancel_token: &CancellationToken,
+) -> eyre::Result<()> {
+    let grace_elapsed = async {
+        cancel_token.cancelled().await;
+        tokio::time::sleep(APP_SHUTDOWN_GRACE).await;
+    };
+
+    tokio::select! {
+        biased;
+
+        result = app_loop => result,
+        () = grace_elapsed => {
+            warn!(
+                grace_secs = APP_SHUTDOWN_GRACE.as_secs(),
+                "Application loop did not finish its message within the shutdown grace period; dropped it"
+            );
+            Err(ShutdownGraceElapsed.into())
+        }
+    }
+}
+
+/// What `run` does with an error coming out of [`go`].
+enum AppExit {
+    GracefulShutdown,
+    Halt(String),
+    Failure,
+}
+
+/// A hung engine must halt rather than fail, or the supervisor restarts the node.
+fn app_exit(e: &eyre::Report, shutting_down: bool, safety_hang: &Option<String>) -> AppExit {
+    if shutting_down && (e.is::<ConsensusChannelClosed>() || e.is::<ShutdownGraceElapsed>()) {
+        AppExit::GracefulShutdown
+    } else if let Some(reason) = safety_hang {
+        AppExit::Halt(reason.clone())
+    } else {
+        AppExit::Failure
+    }
 }
 
 /// A type that cannot be instantiated.
@@ -149,9 +217,8 @@ struct AppRequestContext {
     metrics: AppMetrics,
     proposer_selector: RoundRobin,
     status_rx: watch::Receiver<StatusSnapshot>,
-    /// Last time the consensus `go()` loop was able to poll; `None` until
-    /// `ConsensusReady` completes.
-    heartbeat_rx: watch::Receiver<Option<Instant>>,
+    /// Last time the consensus `go()` loop was able to poll.
+    heartbeat_rx: watch::Receiver<Instant>,
 }
 
 /// Cap concurrent store/EL-backed app requests. Probes never take a slot.
@@ -265,39 +332,115 @@ async fn acquire_store_slot(
 /// It listens for messages from consensus and monitors the app-request task.
 /// App requests are processed in a separate task so they don't block consensus.
 ///
+/// Cancellation is observed between messages, never within one, so this loop never
+/// interrupts a handler itself. The bound comes from [`within_shutdown_grace`], which drops
+/// the loop part-way through its handler once [`APP_SHUTDOWN_GRACE`] has passed since
+/// cancellation, discarding the result.
+///
 /// # Errors
 /// Returns an error if handling a message fails or one of the channels is closed unexpectedly.
 /// This will cause the application to shut down.
-/// Otherwise, it runs indefinitely until cancelled.
+/// Otherwise, it runs until `cancel_token` is cancelled.
+// Each argument is a distinct channel, task handle or deferred reply owned by
+// `run`; grouping them into a struct would only rename the same borrows.
+#[allow(clippy::too_many_arguments)]
 async fn go(
     state: &mut State,
     mut channels: Channels<ArcContext>,
     engine: &Engine,
     status_tx: watch::Sender<StatusSnapshot>,
-    heartbeat_tx: watch::Sender<Option<Instant>>,
+    heartbeat_tx: watch::Sender<Instant>,
     app_req_task: &mut JoinHandle<eyre::Result<Never>>,
-) -> eyre::Result<Never> {
+    pending_ready: &mut Option<consensus_ready::PendingConsensusReady>,
+    pending_finalized: &mut Option<finalized::PendingFinalized>,
+    cancel_token: &CancellationToken,
+) -> eyre::Result<()> {
+    // `ConsensusReady` spawns any long-running EL startup work — crash recovery
+    // and pipeline sync — on a task and hands back its `JoinHandle`. The loop
+    // must stay free to receive the host RPCs that the sync actor sends
+    // (notably `GetHistoryMinHeight`), or the probe and the sync actor stall.
+    // `pending_ready` lives in `run` so every exit from this loop, cancellation
+    // included, leaves an unfinished drive for the caller to abort.
+
     // Ticks while `go()` is polling. A tick does not fire while
     // `handle_consensus` is awaiting, so `/health` can detect a wedged loop.
-    //
-    // `ConsensusReady` runs handshake, replay and checkpoint sync inline on this
-    // loop and can legitimately block it for far longer than the liveness budget,
-    // so no heartbeat is published until it completes and `/health` stays OK.
     let mut heartbeat = interval(std::time::Duration::from_secs(1));
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut startup_done = false;
 
     loop {
         tokio::select! {
             biased;
 
+            // Only checked between messages, so a handler is never preempted part-way through.
+            _ = cancel_token.cancelled() => return Ok(()),
+
+            // Startup task completed: apply its outcome and send the StartHeight
+            // reply. A `JoinError` is fatal (see `startup_task_died`).
+            startup_result = consensus_ready::await_startup(pending_ready), if pending_ready.is_some() => {
+                let pending = pending_ready
+                    .take()
+                    .expect("guarded by pending_ready.is_some()");
+                let startup = startup_result.map_err(consensus_ready::startup_task_died)??;
+                consensus_ready::finalize_startup(state, engine, pending, startup)
+                    .await
+                    .wrap_err("Error finalizing ConsensusReady after pre-consensus EL startup")?;
+
+                status_tx.send_if_modified(|current| {
+                    let new = state.status_snapshot();
+                    if *current != new {
+                        *current = new;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                let _ = heartbeat_tx.send(Instant::now());
+            },
+
+            // Execution-layer finalization completed: advance the height and
+            // reply so consensus starts the next one. Any failure here ends the
+            // height rather than running it again (see `finalized::begin`).
+            finalized_result = finalized::await_finalized(pending_finalized), if pending_finalized.is_some() => {
+                let pending = pending_finalized
+                    .take()
+                    .expect("guarded by pending_finalized.is_some()");
+                let height = pending.height();
+                let info = finalized_result
+                    .map_err(|e| finalized::finalize_task_died(height, e))??;
+                finalized::finalize(state, pending, info)
+                    .await
+                    .wrap_err("Error finalizing a height after the execution layer applied it")?;
+
+                status_tx.send_if_modified(|current| {
+                    let new = state.status_snapshot();
+                    if *current != new {
+                        *current = new;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            },
+
             msg = channels.consensus.recv() => match msg {
                 Some(msg) => {
-                    let is_consensus_ready = matches!(msg, AppMsg::ConsensusReady { .. });
-
-                    // Abort on error to shut down the application.
-                    handle_consensus(msg, state, &mut channels, engine).await
-                        .wrap_err("Error handling consensus message")?;
+                    // Abort on error to shut down the application. If a startup
+                    // drive is still running, dropping it does not stop the EL.
+                    match handle_consensus(msg, state, &mut channels, engine)
+                        .await
+                        .wrap_err("Error handling consensus message")
+                    {
+                        Ok(Pending::None) => {}
+                        Ok(Pending::ConsensusReady(pending)) => *pending_ready = Some(pending),
+                        Ok(Pending::Finalized(pending)) => {
+                            if let Err(e) = pending.install(pending_finalized) {
+                                return Err(error_if_startup_in_flight(pending_ready, e));
+                            }
+                        }
+                        Err(e) => {
+                            return Err(error_if_startup_in_flight(pending_ready, e));
+                        }
+                    }
 
                     // Skip the publish when nothing changed: most consensus messages
                     // (sync queries, restream requests, vote-extension hooks) leave the
@@ -311,31 +454,54 @@ async fn go(
                             false
                         }
                     });
-
-                    startup_done |= is_consensus_ready;
-                    if startup_done {
-                        let _ = heartbeat_tx.send(Some(Instant::now()));
-                    }
+                    let _ = heartbeat_tx.send(Instant::now());
                 },
                 None => {
-                    return Err(ConsensusChannelClosed.into());
+                    return Err(error_if_startup_in_flight(
+                        pending_ready,
+                        ConsensusChannelClosed.into(),
+                    ));
                 }
             },
 
             result = &mut *app_req_task => {
                 // The app-request task should run forever; if it exits, propagate the error.
-                match result {
+                let err = match result {
                     Ok(Ok(never)) => match never {},
-                    Ok(Err(e)) => return Err(e.wrap_err("App request task failed")),
-                    Err(e) => return Err(eyre!("App request task panicked: {e}")),
-                }
+                    Ok(Err(e)) => e.wrap_err("App request task failed"),
+                    Err(e) => eyre!("App request task panicked: {e}"),
+                };
+                return Err(error_if_startup_in_flight(pending_ready, err));
             },
 
-            _ = heartbeat.tick(), if startup_done => {
-                let _ = heartbeat_tx.send(Some(Instant::now()));
+            _ = heartbeat.tick() => {
+                let _ = heartbeat_tx.send(Instant::now());
             },
         }
     }
+}
+
+/// If a pre-consensus EL drive is still running, wrap the loop error so the
+/// operator gets the snapshot-restore steps. Dropping the task does not stop
+/// an EL that already accepted a forkchoice.
+fn error_if_startup_in_flight(
+    pending: &mut Option<consensus_ready::PendingConsensusReady>,
+    err: eyre::Report,
+) -> eyre::Report {
+    if let Some(pending) = pending.take() {
+        pending.abort_if_unfinished();
+        consensus_ready::startup_abandoned(err)
+    } else {
+        err
+    }
+}
+
+/// Work a consensus message handed back to the event loop to finish later, so
+/// the loop keeps serving messages while the execution layer runs.
+enum Pending {
+    None,
+    ConsensusReady(consensus_ready::PendingConsensusReady),
+    Finalized(finalized::PendingFinalized),
 }
 
 async fn handle_consensus(
@@ -343,17 +509,29 @@ async fn handle_consensus(
     state: &mut State,
     channels: &mut Channels<ArcContext>,
     engine: &Engine,
-) -> eyre::Result<()> {
+) -> eyre::Result<Pending> {
     match msg {
         // Consensus is ready.
         // The application replies with a message to instruct
         // consensus to start at a given height.
+        //
+        // Returns early because, unlike every other message, this may spawn
+        // crash recovery or pipeline sync and hand a `PendingConsensusReady`
+        // back to the event loop (which keeps serving host RPCs while the
+        // drives run).
         AppMsg::ConsensusReady { reply } => {
             let _guard = state.metrics.start_msg_process_timer("ConsensusReady");
 
             info!("🚦 Consensus is ready");
 
-            consensus_ready::handle(state, engine, reply).await?;
+            return Ok(
+                match consensus_ready::begin(state, engine, channels.sync_requests.as_ref(), reply)
+                    .await?
+                {
+                    Some(pending) => Pending::ConsensusReady(pending),
+                    None => Pending::None,
+                },
+            );
         }
 
         // Consensus has started a new round.
@@ -367,8 +545,17 @@ async fn handle_consensus(
         } => {
             let _guard = state.metrics.start_msg_process_timer("StartedRound");
 
-            started_round::handle(state, engine, height, round, proposer, role, reply_value)
-                .await?;
+            started_round::handle(
+                state,
+                engine,
+                &channels.value_admission,
+                height,
+                round,
+                proposer,
+                role,
+                reply_value,
+            )
+            .await?;
         }
 
         // Request to build a local value to propose.
@@ -408,7 +595,16 @@ async fn handle_consensus(
                 .metrics
                 .start_msg_process_timer("ReceivedProposalPart");
 
-            received_proposal_part::handle(state, engine, from, published_by, part, reply).await;
+            received_proposal_part::handle(
+                state,
+                engine,
+                &channels.value_admission,
+                from,
+                published_by,
+                part,
+                reply,
+            )
+            .await;
         }
 
         // Notification that consensus has decided a value.
@@ -435,6 +631,10 @@ async fn handle_consensus(
         }
 
         // Notification that a height has been finalized.
+        //
+        // Returns early: the execution-layer forkchoice update `Decided` spawned may
+        // still be running, so the reply is handed back to the event loop to send once
+        // it lands.
         AppMsg::Finalized {
             certificate,
             extensions: _,
@@ -453,7 +653,9 @@ async fn handle_consensus(
                 "📜 Consensus has finalized the height"
             );
 
-            finalized::handle(state, certificate, evidence, reply).await?;
+            return finalized::begin(state, certificate, evidence, reply)
+                .await
+                .map(Pending::Finalized);
         }
 
         // A value has been synced from the network.
@@ -463,6 +665,7 @@ async fn handle_consensus(
             round,
             proposer,
             value_bytes,
+            certificate_value_id,
             reply,
         } => {
             let _guard = state.metrics.start_msg_process_timer("ProcessSyncedValue");
@@ -476,6 +679,7 @@ async fn handle_consensus(
                 round,
                 proposer,
                 value_bytes,
+                certificate_value_id,
                 reply,
             )
             .await?;
@@ -490,9 +694,7 @@ async fn handle_consensus(
 
         // Request for the earliest height available in the block store.
         AppMsg::GetHistoryMinHeight { reply } => {
-            let _guard = state.metrics.start_msg_process_timer("GetHistoryMinHeight");
-
-            get_history_min_height::handle(state, engine, reply).await?;
+            get_history_min_height::handle(state, engine, reply);
         }
 
         // Request to re-stream a proposal that was previously seen at valid_round or round (if valid_round is Nil).
@@ -534,7 +736,7 @@ async fn handle_consensus(
         }
     }
 
-    Ok(())
+    Ok(Pending::None)
 }
 
 async fn handle_app_request(req: AppRequest, ctx: &AppRequestContext) -> eyre::Result<()> {
@@ -750,7 +952,7 @@ fn handle_get_health(ctx: &AppRequestContext, reply: oneshot::Sender<Health>) {
 }
 
 fn handle_get_sync_state(ctx: &AppRequestContext, reply: oneshot::Sender<SyncState>) {
-    let sync_state = ctx.status_rx.borrow().sync_state;
+    let sync_state = ctx.status_rx.borrow().live_sync_state();
     reply_or_log(reply, sync_state, "GetSyncState");
 }
 
@@ -893,19 +1095,30 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use alloy_primitives::{Address as AlloyAddress, Bloom, Bytes as AlloyBytes, U256};
-    use alloy_rpc_types_engine::{ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3};
+    use alloy_rpc_types_engine::{
+        ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3, ForkchoiceUpdated,
+        PayloadId as AlloyPayloadId, PayloadStatus, PayloadStatusEnum,
+    };
     use arc_consensus_db::{DbUpgrade, Store};
+    use arc_consensus_types::payload::ArcPayload;
+    use arc_consensus_types::payload_attributes::ArcPayloadAttributes;
     use arc_consensus_types::signing::PrivateKey;
     use arc_consensus_types::{
         Address, BlockHash, CommitCertificate, CommitCertificateType, Height, Round, Validator,
         ValidatorSet, ValueId,
     };
-    use arc_eth_engine::engine::{MockEngineAPI, MockEthereumAPI};
+    use arc_eth_engine::capabilities::EngineCapabilities;
+    use arc_eth_engine::engine::{EngineAPI, MockEngineAPI, MockEthereumAPI};
     use arc_eth_engine::json_structures::ExecutionBlock;
     use bytesize::ByteSize;
+    use malachitebft_app_channel::app::engine::host::SyncedValueOutcome;
+    use malachitebft_app_channel::app::engine::util::value_admission::ValueAdmissionPublisher;
+    use malachitebft_app_channel::app::events::TxEvent;
     use mockall::predicate::eq;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
+    use ssz::Encode;
+    use tokio::sync::{mpsc, Notify};
 
     use crate::metrics::DbMetrics;
     use crate::request::CONSENSUS_LOOP_LIVENESS;
@@ -1112,6 +1325,8 @@ mod tests {
             previous_block: None,
             validator_set: validator_set(),
             sync_state: crate::utils::sync_state::SyncState::InSync,
+            sync_catch_up_threshold: std::time::Duration::from_secs(60),
+            block_schedule: None,
         }
     }
 
@@ -1139,7 +1354,7 @@ mod tests {
             metrics: AppMetrics::default(),
             proposer_selector: RoundRobin,
             status_rx,
-            heartbeat_rx: watch::channel(Some(Instant::now())).1,
+            heartbeat_rx: watch::channel(Instant::now()).1,
         };
         (ctx, dir)
     }
@@ -1597,6 +1812,8 @@ mod tests {
         engine: Engine,
         metrics: AppMetrics,
     ) -> (AppRequestContext, tempfile::TempDir) {
+        use std::time::Duration;
+
         use arc_consensus_db::{DbMetrics, DbUpgrade};
         use bytesize::ByteSize;
 
@@ -1622,6 +1839,8 @@ mod tests {
             previous_block: None,
             validator_set: ValidatorSet::new(vec![Validator::new(public_key, 1)]),
             sync_state: crate::utils::sync_state::SyncState::InSync,
+            sync_catch_up_threshold: Duration::from_millis(1500),
+            block_schedule: None,
         });
 
         let ctx = AppRequestContext {
@@ -1631,7 +1850,7 @@ mod tests {
             metrics,
             proposer_selector: ArcContext::default().proposer_selector,
             status_rx,
-            heartbeat_rx: watch::channel(Some(Instant::now())).1,
+            heartbeat_rx: watch::channel(Instant::now()).1,
         };
 
         (ctx, dir)
@@ -1716,7 +1935,7 @@ mod tests {
 
     struct TestApp {
         ctx: AppRequestContext,
-        heartbeat_tx: watch::Sender<Option<Instant>>,
+        heartbeat_tx: watch::Sender<Instant>,
         _dir: tempfile::TempDir,
     }
 
@@ -1752,8 +1971,10 @@ mod tests {
                 }),
                 validator_set: ValidatorSet::new(vec![Validator::new(public_key, 1)]),
                 sync_state: SyncState::InSync,
+                sync_catch_up_threshold: Duration::from_secs(60),
+                block_schedule: None,
             });
-            let (heartbeat_tx, heartbeat_rx) = watch::channel(Some(Instant::now()));
+            let (heartbeat_tx, heartbeat_rx) = watch::channel(Instant::now());
 
             Self {
                 ctx: AppRequestContext {
@@ -1973,7 +2194,7 @@ mod tests {
             .store
             .store_decided_block(
                 CommitCertificate::new(height, Round::new(0), ValueId::new(block_hash), vec![]),
-                execution_payload(1, block_hash),
+                ArcPayload::Legacy(execution_payload(1, block_hash)),
                 proposer,
             )
             .await
@@ -2054,9 +2275,7 @@ mod tests {
         let stale = Instant::now()
             .checked_sub(CONSENSUS_LOOP_LIVENESS + Duration::from_millis(1))
             .expect("monotonic clock has more than 60s of history");
-        app.heartbeat_tx
-            .send(Some(stale))
-            .expect("heartbeat updates");
+        app.heartbeat_tx.send(stale).expect("heartbeat updates");
 
         let (tx, rx) = oneshot::channel();
         assert_eq!(
@@ -2074,26 +2293,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_request_is_ok_before_consensus_ready_completes() {
-        let app = TestApp::open().await;
-        app.heartbeat_tx.send(None).expect("heartbeat updates");
-
-        let (tx, rx) = oneshot::channel();
-        assert_eq!(
-            reply(
-                &app.ctx,
-                AppRequest::GetHealth {
-                    enqueued_at: std::time::Instant::now(),
-                    reply: tx,
-                },
-                rx
-            )
-            .await,
-            Health::Ok
-        );
-    }
-
-    #[tokio::test]
     async fn health_request_ignores_a_dropped_reply() {
         let app = TestApp::open().await;
         let (tx, rx) = oneshot::channel();
@@ -2107,5 +2306,510 @@ mod tests {
         )
         .await
         .expect("a dropped reply is not a handler failure");
+    }
+
+    /// Engine API whose `new_payload` parks until released, holding the
+    /// `ProcessSyncedValue` handler at an await point.
+    struct GatedEngine {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl EngineAPI for GatedEngine {
+        async fn exchange_capabilities(&self) -> eyre::Result<EngineCapabilities> {
+            unreachable!("not used by ProcessSyncedValue")
+        }
+
+        async fn forkchoice_updated(
+            &self,
+            _: BlockHash,
+            _: Option<ArcPayloadAttributes>,
+            _: Duration,
+        ) -> eyre::Result<ForkchoiceUpdated> {
+            unreachable!("not used by ProcessSyncedValue")
+        }
+
+        async fn get_payload(
+            &self,
+            _: AlloyPayloadId,
+            _: bool,
+            _: Duration,
+        ) -> eyre::Result<ArcPayload> {
+            unreachable!("not used by ProcessSyncedValue")
+        }
+
+        async fn new_payload(
+            &self,
+            _: &ArcPayload,
+            _: Vec<arc_consensus_types::B256>,
+            _: BlockHash,
+            _: Duration,
+        ) -> eyre::Result<PayloadStatus> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(PayloadStatus::from_status(PayloadStatusEnum::Valid))
+        }
+    }
+
+    /// A `ProcessSyncedValue` message for a canonical height-1 payload, and the
+    /// receiver for its reply.
+    fn process_synced_value() -> (
+        AppMsg<ArcContext>,
+        oneshot::Receiver<SyncedValueOutcome<ArcContext>>,
+    ) {
+        let height = Height::new(1);
+        let canonical = ArcPayload::Legacy(execution_payload(height.as_u64(), BlockHash::ZERO))
+            .canonical_block_hash()
+            .expect("recompute canonical hash");
+        let payload = ArcPayload::Legacy(execution_payload(height.as_u64(), canonical));
+
+        #[cfg(not(feature = "payload-v1"))]
+        let value_bytes = payload
+            .try_as_legacy()
+            .expect("legacy payload")
+            .as_ssz_bytes();
+        #[cfg(feature = "payload-v1")]
+        let value_bytes = payload.as_ssz_bytes();
+
+        let (reply, outcome) = oneshot::channel();
+        let msg = AppMsg::ProcessSyncedValue {
+            height,
+            round: Round::new(0),
+            proposer: Address::new([0u8; 20]),
+            value_bytes: value_bytes.into(),
+            certificate_value_id: ValueId::new(canonical),
+            reply,
+        };
+        (msg, outcome)
+    }
+
+    struct GatedRun {
+        app: JoinHandle<eyre::Result<()>>,
+        tx_consensus: mpsc::Sender<AppMsg<ArcContext>>,
+        cancel_token: CancellationToken,
+        graceful_shutdown: CancellationToken,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        tx_app_req: mpsc::Sender<AppRequest>,
+        _dir: tempfile::TempDir,
+    }
+
+    /// Spawns [`run`] against a [`GatedEngine`]. `queued` is waiting in the consensus channel
+    /// and the token is already cancelled (if `cancelled`) before the loop first polls.
+    async fn spawn_gated_run(cancelled: bool, queued: Option<AppMsg<ArcContext>>) -> GatedRun {
+        let (state, dir) = crate::state::open_state_with_halt(None).await;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let engine = Engine::new(
+            Box::new(GatedEngine {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+            Box::new(MockEthereumAPI::new()),
+        );
+
+        let (tx_consensus, consensus) = mpsc::channel(1);
+        if let Some(msg) = queued {
+            tx_consensus.try_send(msg).expect("channel has room");
+        }
+        let channels = Channels {
+            consensus,
+            network: mpsc::channel(1).0,
+            events: TxEvent::new(),
+            requests: mpsc::channel(1).0,
+            net_requests: mpsc::channel(1).0,
+            sync_requests: None,
+            value_admission: ValueAdmissionPublisher::new().reader(),
+        };
+        let (tx_app_req, rx_app_req) = mpsc::channel(1);
+        let (status_tx, _) = watch::channel(state.status_snapshot());
+
+        let cancel_token = CancellationToken::new();
+        if cancelled {
+            cancel_token.cancel();
+        }
+        let graceful_shutdown = CancellationToken::new();
+
+        let app = tokio::spawn(run(
+            state,
+            channels,
+            engine,
+            rx_app_req,
+            status_tx,
+            cancel_token.clone(),
+            graceful_shutdown.clone(),
+            watch::channel(None).1,
+        ));
+
+        GatedRun {
+            app,
+            tx_consensus,
+            cancel_token,
+            graceful_shutdown,
+            entered,
+            release,
+            tx_app_req,
+            _dir: dir,
+        }
+    }
+
+    /// Sends `ProcessSyncedValue` and returns once its handler is parked in [`GatedEngine`].
+    async fn park_a_handler(gated: &GatedRun) -> oneshot::Receiver<SyncedValueOutcome<ArcContext>> {
+        let (msg, outcome) = process_synced_value();
+        gated
+            .tx_consensus
+            .send(msg)
+            .await
+            .expect("app loop is running");
+        gated.entered.notified().await;
+        outcome
+    }
+
+    #[tokio::test]
+    async fn cancellation_lets_the_handler_in_flight_finish() {
+        let gated = spawn_gated_run(false, None).await;
+        let outcome = park_a_handler(&gated).await;
+
+        gated.cancel_token.cancel();
+        tokio::task::yield_now().await;
+        assert!(
+            !gated.app.is_finished(),
+            "cancellation must not drop the handler at its await point"
+        );
+
+        gated.release.notify_one();
+        assert!(matches!(
+            outcome.await.expect("the handler replies"),
+            SyncedValueOutcome::Verdict(_)
+        ));
+        gated
+            .app
+            .await
+            .expect("app task joins")
+            .expect("a cancelled run is a clean exit");
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_over_a_queued_message() {
+        let (msg, outcome) = process_synced_value();
+        let gated = spawn_gated_run(true, Some(msg)).await;
+
+        gated
+            .app
+            .await
+            .expect("app task joins")
+            .expect("a cancelled run is a clean exit");
+        assert!(
+            outcome.await.is_err(),
+            "a message still queued at cancellation must not be handled"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_shutdown_grace_runs_from_cancellation() {
+        let mut gated = spawn_gated_run(false, None).await;
+        let outcome = park_a_handler(&gated).await;
+        tokio::time::pause();
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3600), &mut gated.app)
+                .await
+                .is_err(),
+            "the grace must not run before cancellation"
+        );
+
+        gated.cancel_token.cancel();
+        assert!(
+            tokio::time::timeout(APP_SHUTDOWN_GRACE - Duration::from_secs(1), &mut gated.app)
+                .await
+                .is_err(),
+            "a handler must not be dropped within the grace"
+        );
+
+        gated.release.notify_one();
+        assert!(matches!(
+            outcome.await.expect("the handler replies"),
+            SyncedValueOutcome::Verdict(_)
+        ));
+        gated
+            .app
+            .await
+            .expect("app task joins")
+            .expect("a cancelled run is a clean exit");
+    }
+
+    #[tokio::test]
+    async fn a_handler_past_the_shutdown_grace_is_dropped_and_run_still_cleans_up() {
+        let gated = spawn_gated_run(false, None).await;
+        let outcome = park_a_handler(&gated).await;
+        tokio::time::pause();
+
+        gated.cancel_token.cancel();
+        let err = gated
+            .app
+            .await
+            .expect("app task joins")
+            .expect_err("a dropped handler must not read as a clean exit");
+
+        assert!(err.is::<ShutdownGraceElapsed>(), "{err:#}");
+        assert!(
+            outcome.await.is_err(),
+            "the handler must be dropped before it replies"
+        );
+        tokio::time::timeout(Duration::from_secs(1), gated.tx_app_req.closed())
+            .await
+            .expect("run must stop the app-request task");
+    }
+
+    #[tokio::test]
+    async fn a_handler_past_the_shutdown_grace_during_graceful_shutdown_is_a_clean_exit() {
+        let gated = spawn_gated_run(false, None).await;
+        let outcome = park_a_handler(&gated).await;
+        tokio::time::pause();
+
+        gated.graceful_shutdown.cancel();
+        gated.cancel_token.cancel();
+        gated
+            .app
+            .await
+            .expect("app task joins")
+            .expect("running out of grace during a graceful shutdown is a clean exit");
+        assert!(outcome.await.is_err(), "the handler must still be dropped");
+    }
+
+    /// Runs the app loop against a consensus channel that is already closed.
+    async fn run_with_closed_consensus_channel(
+        hang_reason: Option<&str>,
+        shutting_down: bool,
+    ) -> eyre::Result<()> {
+        use malachitebft_app_channel::app::engine::util::value_admission::ValueAdmissionPublisher;
+        use malachitebft_app_channel::app::events::TxEvent;
+
+        let (state, _dir) = crate::state::open_state_with_halt(None).await;
+        let engine = Engine::new(
+            Box::new(MockEngineAPI::new()),
+            Box::new(MockEthereumAPI::new()),
+        );
+
+        let (consensus_tx, consensus_rx) = tokio::sync::mpsc::channel(1);
+        drop(consensus_tx);
+        let channels = Channels {
+            consensus: consensus_rx,
+            network: tokio::sync::mpsc::channel(1).0,
+            events: TxEvent::new(),
+            requests: tokio::sync::mpsc::channel(1).0,
+            net_requests: tokio::sync::mpsc::channel(1).0,
+            sync_requests: None,
+            value_admission: ValueAdmissionPublisher::new().reader(),
+        };
+
+        // Held so the app-request task keeps running while the loop is polled.
+        let (_app_req_tx, rx_app_req) = tokio::sync::mpsc::channel(1);
+        let (status_tx, _status_rx) = watch::channel(state.status_snapshot());
+        let (_hang_tx, safety_hang) = watch::channel(hang_reason.map(str::to_owned));
+
+        let graceful_shutdown = CancellationToken::new();
+        if shutting_down {
+            graceful_shutdown.cancel();
+        }
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run(
+                state,
+                channels,
+                engine,
+                rx_app_req,
+                status_tx,
+                CancellationToken::new(),
+                graceful_shutdown,
+                safety_hang,
+            ),
+        )
+        .await
+        .expect("run must return once the consensus channel is closed")
+    }
+
+    #[tokio::test]
+    async fn closed_consensus_channel_with_safety_hang_halts() {
+        let err = run_with_closed_consensus_channel(Some("WAL append failed"), false)
+            .await
+            .expect_err("a safety hang must not be a clean exit");
+
+        let halt = err
+            .downcast_ref::<HaltAndWait>()
+            .expect("a safety hang must surface as HaltAndWait");
+        assert!(halt.reason.contains("WAL append failed"), "{}", halt.reason);
+    }
+
+    #[tokio::test]
+    async fn closed_consensus_channel_without_safety_hang_is_a_failure() {
+        let err = run_with_closed_consensus_channel(None, false)
+            .await
+            .expect_err("an unexpected close must surface as an error");
+
+        assert!(err.downcast_ref::<ConsensusChannelClosed>().is_some());
+        assert!(err.downcast_ref::<HaltAndWait>().is_none());
+    }
+
+    #[tokio::test]
+    async fn closed_consensus_channel_during_graceful_shutdown_is_clean() {
+        run_with_closed_consensus_channel(None, true)
+            .await
+            .expect("closing the channel during shutdown is expected");
+    }
+
+    #[tokio::test]
+    async fn safety_hang_during_graceful_shutdown_is_clean() {
+        run_with_closed_consensus_channel(Some("WAL append failed"), true)
+            .await
+            .expect("shutdown takes precedence over a recorded safety hang");
+    }
+
+    #[test]
+    fn app_exit_halts_on_any_error_once_the_engine_hung() {
+        let hung = Some("wal corrupted".to_string());
+        let other = eyre!("App request task failed");
+        assert!(matches!(app_exit(&other, false, &hung), AppExit::Halt(r) if r == "wal corrupted"));
+        assert!(matches!(app_exit(&other, false, &None), AppExit::Failure));
+        assert!(matches!(app_exit(&other, true, &hung), AppExit::Halt(r) if r == "wal corrupted"));
+        assert!(matches!(app_exit(&other, true, &None), AppExit::Failure));
+
+        let closed: eyre::Report = ConsensusChannelClosed.into();
+        assert!(matches!(
+            app_exit(&closed, true, &hung),
+            AppExit::GracefulShutdown
+        ));
+        assert!(
+            matches!(app_exit(&closed, false, &hung), AppExit::Halt(r) if r == "wal corrupted")
+        );
+
+        let grace_elapsed: eyre::Report = ShutdownGraceElapsed.into();
+        assert!(matches!(
+            app_exit(&grace_elapsed, true, &hung),
+            AppExit::GracefulShutdown
+        ));
+        assert!(matches!(
+            app_exit(&grace_elapsed, false, &None),
+            AppExit::Failure
+        ));
+    }
+
+    // Polls between two blocks in one timestamp second must not count a fall-behind.
+    // Uses no schedule so age is from the header second (CatchingUp at the threshold).
+    #[tokio::test]
+    async fn status_and_sync_state_polls_do_not_count_fall_behind() {
+        use crate::utils::sync_state::{sync_state, TimestampNowGuard};
+
+        const BLOCK_TS: u64 = 1_000;
+
+        let metrics = AppMetrics::new();
+        let (mut ctx, _dir) = test_context(
+            Engine::new(
+                Box::new(MockEngineAPI::new()),
+                Box::new(MockEthereumAPI::new()),
+            ),
+            metrics.clone(),
+        )
+        .await;
+        let threshold = ctx.status_rx.borrow().sync_catch_up_threshold;
+        let mut snapshot = ctx.status_rx.borrow().clone();
+        snapshot.previous_block = Some(ExecutionBlock {
+            block_hash: BlockHash::repeat_byte(1),
+            block_number: 1,
+            parent_hash: BlockHash::repeat_byte(0),
+            timestamp: BLOCK_TS,
+        });
+        snapshot.block_schedule = None;
+        ctx.status_rx = watch::channel(snapshot).1;
+
+        let _clock =
+            TimestampNowGuard::set(Duration::from_secs(BLOCK_TS) + Duration::from_millis(400));
+        let first = sync_state(BLOCK_TS, 1, None, threshold);
+        assert_eq!(first, SyncState::InSync);
+        metrics.observe_sync_classification(first, Some(BLOCK_TS));
+        assert_eq!(metrics.sync_fell_behind_count(), 0);
+        drop(_clock);
+
+        // Age equals the threshold and is still inside timestamp second T.
+        let _clock = TimestampNowGuard::set(Duration::from_secs(BLOCK_TS) + threshold);
+
+        let (sync_reply, sync_rx) = oneshot::channel();
+        handle_get_sync_state(&ctx, sync_reply);
+        assert_eq!(
+            sync_rx.await.expect("sync-state reply"),
+            SyncState::CatchingUp
+        );
+        assert_eq!(metrics.sync_fell_behind_count(), 0);
+
+        let (status_reply, status_rx) = oneshot::channel();
+        handle_get_status(&ctx, status_reply)
+            .await
+            .expect("get status");
+        let status = status_rx.await.expect("status reply");
+        assert_eq!(status.sync_state, SyncState::CatchingUp);
+        assert_eq!(metrics.sync_fell_behind_count(), 0);
+
+        drop(_clock);
+        let _clock =
+            TimestampNowGuard::set(Duration::from_secs(BLOCK_TS) + Duration::from_millis(800));
+        let second = sync_state(BLOCK_TS, 1, None, threshold);
+        assert_eq!(second, SyncState::InSync);
+        metrics.observe_sync_classification(second, Some(BLOCK_TS));
+        assert_eq!(metrics.sync_fell_behind_count(), 0);
+    }
+
+    // With a 500 ms schedule, an odd height at T + 1.5 s is still InSync from the slot.
+    #[tokio::test]
+    async fn status_poll_at_header_threshold_stays_in_sync_with_schedule() {
+        use crate::schedule::BlockSchedule;
+        use crate::utils::sync_state::{sync_state, TimestampNowGuard};
+
+        const BLOCK_TS: u64 = 1_000;
+
+        let metrics = AppMetrics::new();
+        let (mut ctx, _dir) = test_context(
+            Engine::new(
+                Box::new(MockEngineAPI::new()),
+                Box::new(MockEthereumAPI::new()),
+            ),
+            metrics.clone(),
+        )
+        .await;
+        let threshold = ctx.status_rx.borrow().sync_catch_up_threshold;
+        let schedule = BlockSchedule::new(Duration::from_millis(500));
+        let mut snapshot = ctx.status_rx.borrow().clone();
+        snapshot.previous_block = Some(ExecutionBlock {
+            block_hash: BlockHash::repeat_byte(1),
+            block_number: 1,
+            parent_hash: BlockHash::repeat_byte(0),
+            timestamp: BLOCK_TS,
+        });
+        snapshot.block_schedule = schedule;
+        ctx.status_rx = watch::channel(snapshot).1;
+
+        let _clock =
+            TimestampNowGuard::set(Duration::from_secs(BLOCK_TS) + Duration::from_millis(500));
+        let first = sync_state(BLOCK_TS, 1, schedule, threshold);
+        assert_eq!(first, SyncState::InSync);
+        metrics.observe_sync_classification(first, Some(BLOCK_TS));
+        assert_eq!(metrics.sync_fell_behind_count(), 0);
+        drop(_clock);
+
+        let _clock = TimestampNowGuard::set(Duration::from_secs(BLOCK_TS) + threshold);
+
+        let (sync_reply, sync_rx) = oneshot::channel();
+        handle_get_sync_state(&ctx, sync_reply);
+        assert_eq!(sync_rx.await.expect("sync-state reply"), SyncState::InSync);
+        assert_eq!(metrics.sync_fell_behind_count(), 0);
+
+        let (status_reply, status_rx) = oneshot::channel();
+        handle_get_status(&ctx, status_reply)
+            .await
+            .expect("get status");
+        let status = status_rx.await.expect("status reply");
+        assert_eq!(status.sync_state, SyncState::InSync);
+        assert_eq!(metrics.sync_fell_behind_count(), 0);
     }
 }

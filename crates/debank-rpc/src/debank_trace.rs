@@ -12,7 +12,8 @@ use alloy_primitives::{
     hex, keccak256, Address, BlockHash, BlockNumber, Bytes, Log, B256 as H256, U256,
 };
 use alloy_rlp::{RlpDecodable, RlpEncodable};
-use alloy_rpc_types_eth::Header;
+use arc_consensus_types::rpc_header::ArcRpcHeader;
+use reth_primitives_traits::SealedHeader;
 use revm::{database::BundleState, DatabaseRef};
 use revm_inspectors::tracing::{
     types::{CallKind, CallTraceNode},
@@ -239,13 +240,24 @@ impl BlockFile {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct DebankOutPut {
     pub block_file: BlockFile,
-    pub header: Header,
+    pub header: ArcRpcHeader,
     pub state_diff: Bytes,
     pub validation_hash: i64,
+}
+
+impl Default for DebankOutPut {
+    fn default() -> Self {
+        Self {
+            block_file: BlockFile::default(),
+            header: ArcRpcHeader::from_sealed_arc_header(SealedHeader::default(), None),
+            state_diff: Bytes::default(),
+            validation_hash: 0,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -992,6 +1004,13 @@ mod tests {
     };
 
     #[test]
+    fn default_output_header_hash_matches_its_contents() {
+        let header = DebankOutPut::default().header;
+        let hash = header.hash;
+        assert_eq!(header.into_arc_header().unwrap().hash_slow(), hash);
+    }
+
+    #[test]
     fn genesis_synthetic_ids_are_canonical_bytes32_and_drive_validation() {
         let balance_addr: Address = "0x0000000000000000000000000000000000000001"
             .parse()
@@ -1107,7 +1126,7 @@ mod tests {
     #[test]
     fn state_diff_omits_touched_empty_nonexistent_account() {
         let address = Address::repeat_byte(0x11);
-        let mut account = Account::new_not_existing(0);
+        let mut account = Account::new_not_existing(revm::state::TransactionId::ZERO);
         account.mark_touch();
         let mut changes = revm::state::EvmState::default();
         changes.insert(address, account);

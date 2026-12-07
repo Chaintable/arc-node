@@ -22,8 +22,8 @@
 use crate::helpers::{
     check_delegatecall, check_gas_remaining, check_staticcall, emit_event,
     new_reverted_with_early_penalty, read, write, PrecompileErrorOrRevert, ERR_EXECUTION_REVERTED,
-    LOG_BASE_COST, LOG_TOPIC_COST, NATIVE_FIAT_TOKEN_ADDRESS, PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
-    PRECOMPILE_SLOAD_GAS_COST, PRECOMPILE_SSTORE_GAS_COST,
+    LOG_BASE_COST, LOG_TOPIC_COST, NATIVE_FIAT_TOKEN_ADDRESS, PRECOMPILE_SLOAD_GAS_COST,
+    PRECOMPILE_SSTORE_GAS_COST,
 };
 use crate::precompile;
 use alloy_primitives::{Address, StorageKey, U256};
@@ -40,9 +40,6 @@ pub use arc_execution_config::native_coin_control::NATIVE_COIN_CONTROL_ADDRESS;
 
 // Allowed caller form NativeFiatToken
 const ALLOWED_CALLER_ADDRESS: Address = NATIVE_FIAT_TOKEN_ADDRESS;
-
-/// Exported error message / revert string
-pub const BLOCKLISTED_ERROR_MESSAGE: &str = "address is blocklisted";
 
 // Gas costs
 const BLOCKLISTED_EVENT_GAS_COST: u64 = LOG_BASE_COST + 2 * LOG_TOPIC_COST; // 2 topics
@@ -113,11 +110,7 @@ precompile!(run_native_coin_control, precompile_input, hardfork_flags; {
 
             // Decode arguments passed to blocklist function
             let (account,) = abi_decode_raw_borrowed::<INativeCoinControl::blocklistCall>(input)
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, reservoir, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
+                .map_err(|_| new_reverted_with_early_penalty(gas_counter, reservoir, ERR_EXECUTION_REVERTED))?;
 
             // Auth first so the early-revert penalty is reachable regardless of
             // remaining gas; otherwise the success-path floor below OOGs callers
@@ -188,11 +181,7 @@ precompile!(run_native_coin_control, precompile_input, hardfork_flags; {
 
             // Decode arguments passed to isBlocklisted function
             let (account,) = abi_decode_raw_borrowed::<INativeCoinControl::isBlocklistedCall>(input)
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, reservoir, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
+                .map_err(|_| new_reverted_with_early_penalty(gas_counter, reservoir, ERR_EXECUTION_REVERTED))?;
 
             // Early return if not enough gas
             check_gas_remaining(&gas_counter, reservoir, IS_BLOCKLISTED_GAS_COST)?;
@@ -230,11 +219,7 @@ precompile!(run_native_coin_control, precompile_input, hardfork_flags; {
 
             // Decode arguments passed to unBlocklist function
             let (account,) = abi_decode_raw_borrowed::<INativeCoinControl::unBlocklistCall>(input)
-                .map_err(|_|
-                    PrecompileErrorOrRevert::new_reverted_with_penalty(
-                        gas_counter, reservoir, PRECOMPILE_EARLY_REVERT_GAS_PENALTY, ERR_EXECUTION_REVERTED,
-                    )
-                )?;
+                .map_err(|_| new_reverted_with_early_penalty(gas_counter, reservoir, ERR_EXECUTION_REVERTED))?;
 
             // Auth first so the early-revert penalty is reachable regardless of
             // remaining gas; otherwise the success-path floor below OOGs callers
@@ -725,6 +710,7 @@ mod tests {
                     is_static: false,
                     return_memory_offset: 0..0,
                     reservoir: 0,
+                    charged_new_account_state_gas: false,
                 };
 
                 let precompile_res = call_native_coin_control(&mut ctx, &inputs, hardfork_flags);
@@ -779,6 +765,7 @@ mod tests {
                 is_static: false,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
 
             let mut pre_zero8_ctx = mock_context(baseline_flags());
@@ -849,6 +836,7 @@ mod tests {
             is_static: false,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         let result = call_native_coin_control(&mut ctx, &blocklist_input, hardfork_flags)
@@ -873,6 +861,7 @@ mod tests {
             is_static: false,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         let result = call_native_coin_control(&mut ctx, &is_blocklisted_input, hardfork_flags)
@@ -902,6 +891,7 @@ mod tests {
             is_static: false,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         let result = call_native_coin_control(&mut ctx, &is_blocklisted_input, hardfork_flags)
@@ -927,6 +917,7 @@ mod tests {
             is_static: false,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         let result = call_native_coin_control(&mut ctx, &blocklist_input, hardfork_flags)
@@ -974,6 +965,7 @@ mod tests {
             is_static: false,
             return_memory_offset: 0..0,
             reservoir: 0,
+            charged_new_account_state_gas: false,
         };
 
         let result = call_native_coin_control(&mut ctx, &unblocklist_input, hardfork_flags)
@@ -1060,6 +1052,7 @@ mod tests {
                     is_static: true,
                     return_memory_offset: 0..0,
                     reservoir: 0,
+                    charged_new_account_state_gas: false,
                 };
 
                 let result = call_native_coin_control(&mut ctx, &inputs, hardfork_flags)
@@ -1105,6 +1098,7 @@ mod tests {
                     is_static: true,
                     return_memory_offset: 0..0,
                     reservoir: 0,
+                    charged_new_account_state_gas: false,
                 };
 
                 let result = call_native_coin_control(&mut ctx, &inputs, hardfork_flags)
@@ -1170,6 +1164,7 @@ mod tests {
                 is_static: false,
                 return_memory_offset: 0..0,
                 reservoir: 0,
+                charged_new_account_state_gas: false,
             };
             assert_provider_db_error_is_fatal(
                 call_native_coin_control(&mut ctx, &inputs, hardfork_flags),

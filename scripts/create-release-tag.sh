@@ -120,11 +120,7 @@ validate_tag() {
 }
 
 format_final_tag() {
-  if [[ -z "${RELEASE_DOMAIN}" ]]; then
-    printf '%s%s.%s.%s\n' "${TAG_PREFIX}" "$1" "$2" "$3"
-  else
-    printf '%s%s.%s.%s-%s\n' "${TAG_PREFIX}" "$1" "$2" "$3" "${RELEASE_DOMAIN}"
-  fi
+  release_format_final_tag "${RELEASE_DOMAIN}" "$1" "$2" "$3"
 }
 
 format_rc_tag() {
@@ -259,22 +255,7 @@ normalize_branch_name() {
 }
 
 latest_global_tag() {
-  local tag version final_tag
-
-  while IFS= read -r tag; do
-    [[ -z "${tag}" ]] && continue
-
-    version="$(tag_version "${tag}")" || continue
-    if [[ "${version}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)-rc[0-9]+$ ]]; then
-      final_tag="$(format_final_tag "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")"
-      if git rev-parse --verify --quiet "refs/tags/${final_tag}" >/dev/null; then
-        continue
-      fi
-    fi
-
-    echo "${tag}"
-    return
-  done < <(git tag --list "${TAG_PREFIX}[0-9]*" --sort=-v:refname)
+  release_latest_tag "${RELEASE_DOMAIN}"
 }
 
 latest_tag() {
@@ -677,6 +658,8 @@ elif git branch --contains "${SHA}" --format='%(refname:short)' 2>/dev/null | gr
   CHANNEL="release"
 fi
 
+PREVIOUS_FINAL_TAG="$(latest_final_tag_for_candidate "${TAG}" 2>/dev/null || true)"
+
 {
   echo "release_domain=${RELEASE_DOMAIN}"
   echo "tag_prefix=${TAG_PREFIX}"
@@ -692,6 +675,7 @@ fi
   echo "source_ref=${RESOLVED_SOURCE_REF}"
   echo "source_branch=${SOURCE_BRANCH}"
   echo "release_branch=${RELEASE_BRANCH}"
+  echo "previous_final_tag=${PREVIOUS_FINAL_TAG}"
 } > release.env
 
 cat release.env

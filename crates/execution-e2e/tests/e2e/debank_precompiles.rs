@@ -18,6 +18,7 @@
 
 use alloy_consensus::constants::KECCAK_EMPTY;
 use alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS;
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{address, bytes, keccak256, Address, Bytes, B256, U256};
 use alloy_rpc_types_eth::{TransactionInput, TransactionRequest};
 use alloy_sol_types::SolCall;

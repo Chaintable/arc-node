@@ -178,6 +178,7 @@ async fn test_status_endpoint() {
                 prev_payload_hash: None,
                 db_latest_height: Height::new(99),
                 db_earliest_height: Height::new(1),
+                history_min_height: Height::new(10),
                 validator_set: ValidatorSet::default(),
                 undecided_blocks_count: 0,
                 pending_proposal_parts: vec![],
@@ -344,7 +345,7 @@ async fn test_commit_range_over_limit_structured_error() {
     assert!(body.get("failed_heights").is_none());
 }
 
-/// An unavailable sub-range returns the structured 400 with failed heights.
+/// An unavailable sub-range returns the structured error with failed heights.
 #[tokio::test]
 async fn test_commit_range_above_head_structured_error() {
     let server = TestServer::start().await;
@@ -371,7 +372,7 @@ async fn test_commit_range_above_head_structured_error() {
         .await
         .expect("Failed to send request");
 
-    assert_eq!(response.status(), 400);
+    assert_eq!(response.status(), 503);
     let body: serde_json::Value = response.json().await.expect("Failed to parse JSON");
     assert_eq!(
         body,
@@ -641,6 +642,7 @@ async fn test_status_response_structure() {
                 prev_payload_hash: None,
                 db_latest_height: Height::new(12344),
                 db_earliest_height: Height::new(1),
+                history_min_height: Height::new(500),
                 validator_set: ValidatorSet::default(),
                 undecided_blocks_count: 5,
                 pending_proposal_parts: vec![(Height::new(100), 3)],
@@ -670,7 +672,9 @@ async fn test_status_response_structure() {
     assert!(body.get("proposer").is_some());
     assert!(body.get("height_start_time").is_some());
     assert!(body.get("db_latest_height").is_some());
-    assert!(body.get("db_earliest_height").is_some());
+    // The physical store minimum and the served history floor are reported separately.
+    assert_eq!(body.get("db_earliest_height").unwrap(), 1);
+    assert_eq!(body.get("history_min_height").unwrap(), 500);
     assert!(body.get("validator_set").is_some());
     assert!(body.get("undecided_blocks_count").is_some());
     assert!(body.get("pending_proposal_parts").is_some());

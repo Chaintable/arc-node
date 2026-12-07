@@ -564,10 +564,9 @@ pub(crate) fn check_delegatecall(
         || precompile_input.bytecode_address != precompile_address
     {
         return Err(if hardfork_flags.is_active(ArcHardfork::Zero8) {
-            PrecompileErrorOrRevert::new_reverted_with_penalty(
+            new_reverted_with_early_penalty(
                 *gas_counter,
                 precompile_input.reservoir,
-                PRECOMPILE_EARLY_REVERT_GAS_PENALTY,
                 ERR_DELEGATE_CALL_NOT_ALLOWED,
             )
         } else {

@@ -21,6 +21,7 @@ use alloy_eips::{
     eip7702::constants::{EIP7702_DELEGATION_DESIGNATOR, EIP7702_TX_TYPE_ID},
     BlockId, Typed2718,
 };
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{bytes, keccak256, Address, Bytes, U256};
 use alloy_rpc_types_eth::{BlockNumberOrTag, TransactionInput, TransactionRequest};
 use arc_execution_e2e::{chainspec::LOCAL_DEV, ArcSetup, ArcTestNode, TxKind};

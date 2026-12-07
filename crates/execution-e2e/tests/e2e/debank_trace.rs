@@ -20,6 +20,7 @@ use super::helpers::debank::{assert_debank_block, trace_debank_block};
 
 use alloy_consensus::constants::KECCAK_EMPTY;
 use alloy_eips::eip2935::HISTORY_STORAGE_ADDRESS;
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{keccak256, Address, U256};
 use alloy_rpc_types_eth::{BlockNumberOrTag, TransactionRequest};
 use arc_execution_e2e::{ArcSetup, ArcTestNode, TxKind};
